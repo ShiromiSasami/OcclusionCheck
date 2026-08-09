@@ -10,6 +10,7 @@ CLAUDE.md
 *.opendb
 *.sdf
 *.sln
+*.slnx
 *.suo
 *.xcodeproj
 *.xcworkspace
