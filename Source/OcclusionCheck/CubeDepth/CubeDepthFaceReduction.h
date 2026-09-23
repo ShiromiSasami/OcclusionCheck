@@ -3,7 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "CubeOcclusionSample.h"
+#include "CubeDepth/CubeOcclusionSample.h"
 
 /**
  * Shared per-face depth-cubemap reduction logic, used by FCubeFaceAggregator so both the synchronous

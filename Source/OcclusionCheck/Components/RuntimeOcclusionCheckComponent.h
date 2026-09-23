@@ -5,8 +5,10 @@
 #include "CoreMinimal.h"
 #include "Components/SceneComponent.h"
 #include "Engine/EngineTypes.h"
-#include "CubeDepthAsyncReadback.h"
-#include "CubeFaceAggregator.h"
+#include "CubeDepth/CubeDepthAsyncReadback.h"
+#include "CubeDepth/CubeFaceAggregator.h"
+#include "Shared/EnclosureStateChanged.h"
+#include "Shared/OcclusionSmoothing.h"
 #include "RuntimeOcclusionCheckComponent.generated.h"
 
 class USceneCaptureComponent2D;
@@ -17,8 +19,6 @@ class APlayerController;
 struct FCubeOcclusionSample;
 
 DECLARE_LOG_CATEGORY_EXTERN(LogRuntimeOcclusion, Log, All);
-
-DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnEnclosureStateChanged, bool, bIsEnclosed);
 
 /**
  * Periodically captures a low-res scene-depth cubemap around the owning actor and reduces it to a
@@ -41,7 +41,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnEnclosureStateChanged, bool, bIsE
  * all 6 faces internally in one burst, which would make bCaptureAllFacesPerTrigger=false impossible to
  * honor cheaply. Using 6 separate 2D captures lets a single trigger capture just one face when desired.
  */
-UCLASS(ClassGroup=(Audio), meta=(BlueprintSpawnableComponent))
+UCLASS(ClassGroup=(Occlusion), meta=(BlueprintSpawnableComponent))
 class OCCLUSIONCHECK_API URuntimeOcclusionCheckComponent : public USceneComponent
 {
 	GENERATED_BODY()
@@ -49,22 +49,28 @@ class OCCLUSIONCHECK_API URuntimeOcclusionCheckComponent : public USceneComponen
 public:
 	URuntimeOcclusionCheckComponent();
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion")
+	/** Per-face depth capture resolution. A face render target is CubemapResolution x CubemapResolution. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="1", UIMin="4", UIMax="128"))
 	int32 CubemapResolution = 16;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion")
+	/** Distance in uu at or beyond which a depth texel counts as open sky; also the captures' culling distance. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="1.0"))
 	float SkyDistance = 20000.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion")
+	/** Period of the smoothing timer. Must stay above zero: SetTimer treats a rate of 0 as "no timer", which would freeze OcclusionRatio. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="0.01"))
 	float SampleInterval = 0.2f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion")
+	/** FInterpTo speed toward the raw occlusion value. 0 snaps instantly. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="0.0"))
 	float SmoothingSpeed = 3.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion")
+	/** OcclusionRatio at or above which the owner counts as enclosed (hysteresis upper edge). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="0.0", ClampMax="1.0"))
 	float EnclosedThreshold = 0.7f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion")
+	/** OcclusionRatio at or below which the owner counts as open again (hysteresis lower edge). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="0.0", ClampMax="1.0"))
 	float OpenThreshold = 0.3f;
 
 	/** Skip re-capturing if the owner hasn't moved far enough since the last capture, to save cost. */
@@ -81,20 +87,25 @@ public:
 
 	/** Actors excluded from every face's depth capture (applied as HiddenActors on all 6 FaceCaptures). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
-	TArray<AActor*> BlacklistActors;
+	TArray<TObjectPtr<AActor>> BlacklistActors;
 
+	/** Excludes particles from the depth captures. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideParticles = false;
 
+	/** Excludes instanced foliage from the depth captures. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideFoliage = false;
 
+	/** Excludes skeletal meshes from the depth captures. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideSkeletalMeshes = false;
 
+	/** Excludes translucent geometry from the depth captures. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideTranslucency = false;
 
+	/** Excludes decals from the depth captures. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideDecals = false;
 
@@ -106,12 +117,15 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Debug")
 	FVector2D DebugMaskDisplaySize = FVector2D(576.0f, 432.0f);
 
+	/** Smoothed occlusion in [0, 1]: 0 is fully open sky, 1 is fully enclosed. Updated every SampleInterval. */
 	UPROPERTY(BlueprintReadOnly, Category="Occlusion")
 	float OcclusionRatio = 0.0f;
 
+	/** OcclusionRatio resolved to a state through the EnclosedThreshold / OpenThreshold hysteresis band. */
 	UPROPERTY(BlueprintReadOnly, Category="Occlusion")
 	bool bIsEnclosed = false;
 
+	/** Broadcast only when bIsEnclosed flips, not on every sample. */
 	UPROPERTY(BlueprintAssignable, Category="Occlusion")
 	FOnEnclosureStateChanged OnEnclosureStateChanged;
 
@@ -149,15 +163,40 @@ private:
 	/** Draws a debug sphere at this component's location plus one coordinate axes triad per fixed face direction, gated by bShowDebug. */
 	void DrawDebugCapturePoint();
 
-	/** Applies BlacklistActors and the bHideX show-flag toggles to all 6 FaceCaptures. Called once from BeginPlay. */
+	/** Applies BlacklistActors and the bHideX show-flag toggles to all 6 FaceCaptures. Called from every TriggerCapture() so runtime edits to those properties take effect. */
 	void ApplyCaptureBlacklist();
 
-	UPROPERTY()
-	TObjectPtr<USceneCaptureComponent2D> FaceCaptures[6];
+	/**
+	 * Pushes SkyDistance (as the captures' culling distance) and CubemapResolution (as the face render target
+	 * size) into the rig whenever either has changed, so runtime edits reach the captures instead of
+	 * leaving them on the values baked in at construction / BeginPlay. Mirrors
+	 * AOcclusionBakeVolume::EnsureCaptureRig(), which fixes the same mismatch on the bake side.
+	 */
+	void EnsureCaptureRig();
 
-	UPROPERTY()
-	TObjectPtr<UTextureRenderTarget2D> FaceRenderTargets[6];
+	/**
+	 * SkyDistance guarded against the values ClampMin cannot stop, since the property is
+	 * BlueprintReadWrite and can be written from anywhere. Zero or negative would make every depth texel
+	 * compare as open (FCubeDepthFaceReduction tests Depth >= SkyDistance) and report the owner as
+	 * permanently open with nothing logged. Read through this everywhere rather than from the property
+	 * directly: SkyDistance feeds both the captures' culling distance and the readback's open-sky
+	 * threshold, and guarding only one of the two would leave the culling distance below the threshold,
+	 * which EnsureCaptureRig() was added to prevent.
+	 */
+	float GetEffectiveSkyDistance() const;
 
+	// Sized by a literal rather than NumCubeFaces because UHT parses the length of a reflected fixed-size
+	// array itself and does not resolve constants from other headers. The two must stay equal; the
+	// FCubeFaceCaptureRig helpers these are passed to take a reference to a NumCubeFaces array, so a
+	// mismatch is a compile error rather than something that reaches runtime.
+	UPROPERTY()
+	TObjectPtr<USceneCaptureComponent2D> FaceCaptures[NumCubeFaces];
+
+	/** Depth targets the six face captures render into, re-created when CubemapResolution changes. */
+	UPROPERTY()
+	TObjectPtr<UTextureRenderTarget2D> FaceRenderTargets[NumCubeFaces];
+
+	/** Transient texture the debug cross image is uploaded to. Only kept current while bShowDebug is on. */
 	UPROPERTY()
 	TObjectPtr<UTexture2D> DebugMaskTexture;
 
@@ -187,4 +226,9 @@ private:
 
 	/** True once all 6 faces have been captured at least once (BeginPlay priming pass complete). */
 	bool bInitialPrimeComplete = false;
+
+	// Resolution and sky distance the rig was last configured with, compared against the editable
+	// properties by EnsureCaptureRig() so edits made after BeginPlay take effect.
+	int32 CachedRigResolution = 0;
+	float CachedRigSkyDistance = 0.0f;
 };

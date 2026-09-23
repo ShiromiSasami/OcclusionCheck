@@ -3,7 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "CubeOcclusionSample.h"
+#include "CubeDepth/CubeOcclusionSample.h"
 
 /**
  * Owns the running 6-face open/total texel counts and debug mask for a single FCubeOcclusionSample,
@@ -17,7 +17,11 @@
 class OCCLUSIONCHECK_API FCubeFaceAggregator
 {
 public:
-	/** Reduces one face's raw depth texels into the running aggregate and recomputes OpenFraction. */
+	/**
+	 * Reduces one face's raw depth texels into the running aggregate and recomputes OpenFraction.
+	 * FaceIndex must be a valid ECubeFace index ([0, NumCubeFaces)); a face outside that range is
+	 * rejected rather than written, since the per-face counts below are indexed by it directly.
+	 */
 	void SubmitFace(const float* DepthTexels, int32 FaceSize, int32 FaceIndex, float SkyDistance, bool bBuildMask);
 
 	const FCubeOcclusionSample& GetSample() const { return Sample; }
@@ -26,7 +30,11 @@ private:
 	void EnsureInitialized(int32 FaceSize, bool bBuildMask);
 
 	FCubeOcclusionSample Sample;
-	int64 OpenCountPerFace[6] = {};
-	int64 TotalCountPerFace[6] = {};
+	int64 OpenCountPerFace[NumCubeFaces] = {};
+	int64 TotalCountPerFace[NumCubeFaces] = {};
 	bool bCountsInitialized = false;
+
+	// FaceSize the current counts and mask were built for. A submission at a different size resets
+	// both instead of reusing buffers laid out for the old size.
+	int32 CachedFaceSize = 0;
 };

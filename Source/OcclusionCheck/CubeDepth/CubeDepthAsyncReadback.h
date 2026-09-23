@@ -4,7 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "HAL/CriticalSection.h"
-#include "CubeOcclusionSample.h"
+#include "CubeDepth/CubeOcclusionSample.h"
 
 class UTextureRenderTarget2D;
 class FRHIGPUTextureReadback;
@@ -74,4 +74,15 @@ private:
 	mutable FCriticalSection ResultCriticalSection;
 	FCubeOcclusionSample PendingResult;
 	bool bHasResult = false;
+
+	// Set by the copy render command when it could not enqueue (the render target had no RHI texture
+	// yet, which BeginPlay's first capture can hit). Without it the fence is never signalled, IsReady()
+	// stays false forever, and the request would sit in flight permanently -- blocking every later face.
+	bool bCopyEnqueueFailed = false;
+
+	// Set by the copy render command once EnqueueCopy has actually run. Poll() waits for it before
+	// consulting IsReady(), because the readback fence is only cleared inside EnqueueCopy: polling
+	// earlier would read the *previous* copy's still-signalled fence and reduce a face whose GPU copy
+	// has not happened yet.
+	bool bCopyEnqueued = false;
 };
