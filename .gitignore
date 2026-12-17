@@ -2,7 +2,6 @@ Binaries
 DerivedDataCache
 Intermediate
 Saved
-CLAUDE.md
 .vscode
 .vs
 *.VC.db
@@ -16,4 +15,22 @@ CLAUDE.md
 *.xcworkspace
 .idea
 .vsconfig
+/Document/
+/docs/
+
+# AIツール (Claude Code、Codex/ChatGPT、Cursor、Gemini、Copilot など) の設定と作業ファイル
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
 .claude/
+.codex/
+.cursor/
+.cursorrules
+.gemini/
+.aider*
+.mcp.json
+.github/copilot-instructions.md
+/skills/
+/occlusion-rewrite-notes.md
+/occlusion-rewrite-proposal.md
