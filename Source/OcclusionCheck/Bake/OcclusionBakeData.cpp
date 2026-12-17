@@ -1,22 +1,12 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Bake/OcclusionBakeData.h"
-
-namespace
-{
-	// Dimensions is serialized into the asset, so the point count is computed in 64-bit rather than
-	// trusting it to fit: a wrapped int32 product could match OpenFractionSamples.Num() by accident and
-	// let IsValidGrid() pass a grid whose flattened indices run past the end of that array.
-	int64 ComputeGridPointCount(const FIntVector& Dimensions)
-	{
-		return static_cast<int64>(Dimensions.X) * Dimensions.Y * Dimensions.Z;
-	}
-}
+#include "Bake/OcclusionBakeGrid.h"
 
 bool UOcclusionBakeData::IsValidGrid() const
 {
 	return bIsBaked && Dimensions.X > 0 && Dimensions.Y > 0 && Dimensions.Z > 0
-		&& OpenFractionSamples.Num() == ComputeGridPointCount(Dimensions);
+		&& OpenFractionSamples.Num() == OcclusionBakeGrid::SaturatingPointCount(Dimensions);
 }
 
 int32 UOcclusionBakeData::GridIndex(const FIntVector& Coord) const
@@ -71,25 +61,20 @@ void UOcclusionBakeData::BeginBake(const FVector& InGridOrigin, const FVector& I
 	Dimensions = InDimensions;
 	bIsBaked = false;
 
-	// Refuses to allocate rather than wrapping: a grid this large can't be represented by the flattened
-	// int32 index GridIndex() produces, so writing it would corrupt the asset instead of failing loudly.
-	const int64 PointCount = ComputeGridPointCount(Dimensions);
-	if (PointCount <= 0 || PointCount > MAX_int32)
+	// 飽和した値は点数がint32に収まらないことを表す。
+	const int32 PointCount = OcclusionBakeGrid::SaturatingPointCount(Dimensions);
+	if (PointCount <= 0 || PointCount == MAX_int32)
 	{
 		Dimensions = FIntVector(0, 0, 0);
 		OpenFractionSamples.Empty();
 		return;
 	}
 
-	OpenFractionSamples.Init(1.0f, static_cast<int32>(PointCount));
+	OpenFractionSamples.Init(1.0f, PointCount);
 }
 
 void UOcclusionBakeData::WriteSample(const FIntVector& GridCoord, float OpenFraction)
 {
-	// Checked per axis before flattening, not after: GridIndex() folds the three coordinates into one
-	// number, so an out-of-range axis can still land on a valid array index belonging to a different
-	// cell -- (Dimensions.X, 0, 0) flattens to the first cell of the next row -- and IsValidIndex()
-	// would wave it through, silently corrupting a neighbouring sample.
 	const bool bCoordInRange =
 		GridCoord.X >= 0 && GridCoord.X < Dimensions.X &&
 		GridCoord.Y >= 0 && GridCoord.Y < Dimensions.Y &&
@@ -100,6 +85,7 @@ void UOcclusionBakeData::WriteSample(const FIntVector& GridCoord, float OpenFrac
 		return;
 	}
 
+	// BeginBake前の既定Dimensions(1,1,1)ではサンプル配列が空のため、添字も確かめる。
 	const int32 Index = GridIndex(GridCoord);
 	if (OpenFractionSamples.IsValidIndex(Index))
 	{
@@ -109,11 +95,7 @@ void UOcclusionBakeData::WriteSample(const FIntVector& GridCoord, float OpenFrac
 
 void UOcclusionBakeData::EndBake()
 {
-	// BeginBake reports a refused allocation by zeroing Dimensions and emptying the samples, so closing
-	// a bake that never started would leave the flag claiming a result that does not exist. IsValidGrid()
-	// would still reject it, but bIsBaked is serialized and shown in the details panel, and the bake
-	// volume's debug preview reads the asset through it -- a flag that lies is worth not setting.
-	if (ComputeGridPointCount(Dimensions) <= 0 || OpenFractionSamples.Num() == 0)
+	if (OpenFractionSamples.Num() == 0)
 	{
 		return;
 	}

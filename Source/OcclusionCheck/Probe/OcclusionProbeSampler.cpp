@@ -11,11 +11,6 @@ bool FOcclusionProbeSampler::Sample(const UWorld& World, const FVector& WorldLoc
 
 	auto TrySource = [&](const IOcclusionProbeSource& Source) -> bool
 	{
-		// Each attempt reads into its own sample and only commits on success. Auto below hands the same
-		// OutSample to a second source after the first one fails, so writing straight into it would make
-		// the caller's result depend on a source having touched nothing on the way to returning false --
-		// an invariant IOcclusionProbeSource does not ask implementations for. Committing only on success
-		// keeps the fallback correct whatever an implementation does with the sample it was handed.
 		FOcclusionProbeSample Candidate;
 		if (!Source.Sample(World, WorldLocation, Candidate))
 		{
@@ -30,8 +25,6 @@ bool FOcclusionProbeSampler::Sample(const UWorld& World, const FVector& WorldLoc
 	switch (Preference)
 	{
 	case EOcclusionProbeSourceType::Auto:
-		// The volumetric lightmap is the default Volume Lighting Method, so try it first; a level built
-		// with sparse samples instead simply has no volumetric lightmap data and falls through.
 		if (!TrySource(VolumetricLightmapSource))
 		{
 			TrySource(VolumeLightingSampleSource);
@@ -51,8 +44,6 @@ bool FOcclusionProbeSampler::Sample(const UWorld& World, const FVector& WorldLoc
 		break;
 	}
 
-	// Only log when the resolved source changes: Sample() is called once per probe per SampleInterval,
-	// so logging every call would spam the log.
 	if (NewResolvedSourceType != ResolvedSourceType)
 	{
 		UE_LOG(LogOcclusionProbe, Log, TEXT("Occlusion probe source resolved to %s"), LexToString(NewResolvedSourceType));

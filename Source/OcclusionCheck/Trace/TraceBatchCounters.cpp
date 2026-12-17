@@ -23,13 +23,10 @@ void FTraceBatchCounters::SetIssuedCount(int32 InIssuedCount)
 
 	if (IssuedCount <= 0)
 	{
-		// Nothing was queued, so no callback will ever arrive. Complete the batch immediately;
-		// GetBlockedFraction() reports fully open for it, matching the module's "unsampled = open" convention.
 		bComplete = true;
 		return;
 	}
 
-	// Guards against a completion that landed while the caller was still issuing.
 	UpdateCompletion();
 }
 
@@ -40,9 +37,6 @@ float FTraceBatchCounters::GetBlockedFraction() const
 
 void FTraceBatchCounters::UpdateCompletion()
 {
-	// IssuedCount is only finalized after SetIssuedCount() has been called, so completion is
-	// re-evaluated from both sides (here and there) rather than only from the callback: a batch whose
-	// traces all failed to queue has nothing to call back at all.
 	if (IssuedCount > 0 && CompletedCount >= IssuedCount)
 	{
 		bComplete = true;

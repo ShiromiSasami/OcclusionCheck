@@ -9,22 +9,14 @@
 
 class UWorld;
 
-/**
- * Picks which baked probe source to read from and reads it. Owns one instance of every
- * IOcclusionProbeSource implementation (both stateless) and resolves Auto to whichever one has data,
- * preferring the volumetric lightmap. Does not interpret or smooth the sampled values; that's left to
- * the caller.
- */
+/** 読み取り元のベイク済みプローブソースを選び、値を取得する。 */
 class OCCLUSIONCHECK_API FOcclusionProbeSampler
 {
 public:
-	/**
-	 * Selects a source per Preference and reads the baked probe value at WorldLocation.
-	 * @return true if OutSample was filled from real baked data.
-	 */
+	/** Preferenceに従いソースを選び、WorldLocationのベイク済みプローブ値をOutSampleへ読み取る。 */
 	bool Sample(const UWorld& World, const FVector& WorldLocation, EOcclusionProbeSourceType Preference, FOcclusionProbeSample& OutSample);
 
-	/** The source actually read by the most recent Sample() call. None if it couldn't read anything. */
+	/** 直前のSample()呼び出しで実際に読み取ったソース。何も読めなければNone。 */
 	EOcclusionProbeSourceType GetResolvedSourceType() const { return ResolvedSourceType; }
 
 private:

@@ -15,9 +15,7 @@ namespace
 			&& Volume->IntersectBounds(FBoxSphereBounds(WorldLocation, FVector::ZeroVector, 0.0f));
 	}
 
-	// Tries one level's volume at WorldLocation. Returns false both when the volume doesn't cover
-	// WorldLocation at all and when it covers it but InterpolateIncidentRadiancePoint() found no nearby
-	// samples (AccumulatedWeight ~ 0) -- either way the caller should move on to the next level.
+	/** 1レベルのボリュームからWorldLocationの値を読み取る。カバー外か近傍サンプルが無ければ失敗。 */
 	bool TrySampleLevel(const FPrecomputedLightVolume* Volume, const FVector& WorldLocation, FOcclusionProbeSample& OutSample)
 	{
 		if (!IsVolumeUsable(Volume, WorldLocation))
@@ -27,7 +25,7 @@ namespace
 
 		float AccumulatedWeight = 0.0f;
 		float AccumulatedDirectionalLightShadowing = 0.0f;
-		FSHVectorRGB3 AccumulatedIncidentRadiance; // Unused, but required by the octree query below.
+		FSHVectorRGB3 AccumulatedIncidentRadiance;
 		FVector SkyBentNormal = FVector::ZeroVector;
 		Volume->InterpolateIncidentRadiancePoint(WorldLocation, AccumulatedWeight, AccumulatedDirectionalLightShadowing, AccumulatedIncidentRadiance, SkyBentNormal);
 
@@ -36,30 +34,29 @@ namespace
 			return false;
 		}
 
-		// FIndirectLightingCache::InterpolatePoint() (Runtime/Renderer/Private/IndirectLightingCache.cpp:997-1001)
-		// normalizes the same accumulated outputs by dividing through by AccumulatedWeight; do the same here.
 		SkyBentNormal /= AccumulatedWeight;
 		AccumulatedDirectionalLightShadowing /= AccumulatedWeight;
 
-		// FVolumeLightingSample::GetSkyBentNormalUnpacked() (Runtime/Engine/Public/PrecomputedLightVolume.h)
-		// already decodes the packed normal with the shader's *2-1 convention, so this vector's length is
-		// directly the fraction of the sky hemisphere visible from this point (1 = fully open).
-		OutSample.SkyVisibility = FMath::Clamp<float>(static_cast<float>(SkyBentNormal.Size()), 0.0f, 1.0f);
-		OutSample.bHasSkyVisibility = true;
+		// Sky Bent Normalは高品質ライトマップデータでのみ有効。
+		OutSample.bSkyVisibilityAvailable = Volume->IsUsingHighQualityLightMap();
+		if (OutSample.bSkyVisibilityAvailable)
+		{
+			OutSample.SkyVisibility = FMath::Clamp<float>(static_cast<float>(SkyBentNormal.Size()), 0.0f, 1.0f);
+		}
 		OutSample.DirectionalLightShadowing = FMath::Clamp(AccumulatedDirectionalLightShadowing, 0.0f, 1.0f);
-		OutSample.bValid = true;
+		OutSample.bDirectionalShadowingAvailable = true;
 		return true;
 	}
 }
 
 bool FVolumeLightingSampleProbeSource::Sample(const UWorld& World, const FVector& WorldLocation, FOcclusionProbeSample& OutSample) const
 {
+	OutSample = FOcclusionProbeSample{};
 	if (!IsStaticLightingAllowed())
 	{
 		return false;
 	}
 
-	// Persistent level first, matching FVolumetricLightmapProbeSource::FindVolumetricLightmapData().
 	if (World.PersistentLevel != nullptr && TrySampleLevel(World.PersistentLevel->PrecomputedLightVolume, WorldLocation, OutSample))
 	{
 		return true;

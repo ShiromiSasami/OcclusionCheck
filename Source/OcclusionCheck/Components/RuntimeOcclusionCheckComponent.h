@@ -3,12 +3,11 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Components/SceneComponent.h"
+#include "Components/OcclusionCheckComponentBase.h"
 #include "Engine/EngineTypes.h"
 #include "CubeDepth/CubeDepthAsyncReadback.h"
+#include "CubeDepth/CubeDepthSyncReadback.h"
 #include "CubeDepth/CubeFaceAggregator.h"
-#include "Shared/EnclosureStateChanged.h"
-#include "Shared/OcclusionSmoothing.h"
 #include "RuntimeOcclusionCheckComponent.generated.h"
 
 class USceneCaptureComponent2D;
@@ -16,219 +15,152 @@ class UTextureRenderTarget2D;
 class UTexture2D;
 class UCanvas;
 class APlayerController;
-struct FCubeOcclusionSample;
 
-DECLARE_LOG_CATEGORY_EXTERN(LogRuntimeOcclusion, Log, All);
-
-/**
- * Periodically captures a low-res scene-depth cubemap around the owning actor and reduces it to a
- * smoothed occlusion ratio, used to detect whether the actor is in an enclosed space or in the open.
- *
- * Unifies what used to be two separate components (USyncRuntimeOcclusionComponent and
- * UAsyncRuntimeOcclusionComponent) behind two independent toggles:
- *  - bUseAsyncReadback: blocking (stalls the game thread until the GPU copy completes) vs. non-blocking
- *    (FCubeDepthAsyncReadback, spread across however many frames the copy actually takes) readback.
- *  - bCaptureAllFacesPerTrigger: capture and aggregate all 6 faces on every movement trigger (one fresh
- *    sample per trigger, more render cost) vs. round-robin one face per trigger (cheaper per trigger,
- *    but the 6 faces making up one aggregate sample may have been captured from slightly different
- *    owner positions, up to ~6x MinCaptureMoveDistance apart -- acceptable given OcclusionRatio is
- *    already smoothed via SmoothingSpeed).
- * All 4 combinations are meaningful, so both are exposed as orthogonal properties rather than a
- * single mode enum.
- *
- * The 6 cube faces are always captured with 6 independent, world-axis-fixed USceneCaptureComponent2D's
- * rather than a single USceneCaptureComponentCube: CaptureScene() on a cube component always renders
- * all 6 faces internally in one burst, which would make bCaptureAllFacesPerTrigger=false impossible to
- * honor cheaply. Using 6 separate 2D captures lets a single trigger capture just one face when desired.
- */
+/** 周囲のシーン深度キューブマップから遮蔽率を求め、屋内外を判定するコンポーネント。 */
 UCLASS(ClassGroup=(Occlusion), meta=(BlueprintSpawnableComponent))
-class OCCLUSIONCHECK_API URuntimeOcclusionCheckComponent : public USceneComponent
+class OCCLUSIONCHECK_API URuntimeOcclusionCheckComponent : public UOcclusionCheckComponentBase
 {
 	GENERATED_BODY()
 
 public:
 	URuntimeOcclusionCheckComponent();
 
-	/** Per-face depth capture resolution. A face render target is CubemapResolution x CubemapResolution. */
+	/** 1面あたりの深度キャプチャ解像度。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="1", UIMin="4", UIMax="128"))
 	int32 CubemapResolution = 16;
 
-	/** Distance in uu at or beyond which a depth texel counts as open sky; also the captures' culling distance. */
+	/** 空と判定する深度距離(uu)。キャプチャのカリング距離も兼ねる。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="1.0"))
 	float SkyDistance = 20000.0f;
 
-	/** Period of the smoothing timer. Must stay above zero: SetTimer treats a rate of 0 as "no timer", which would freeze OcclusionRatio. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="0.01"))
-	float SampleInterval = 0.2f;
-
-	/** FInterpTo speed toward the raw occlusion value. 0 snaps instantly. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="0.0"))
-	float SmoothingSpeed = 3.0f;
-
-	/** OcclusionRatio at or above which the owner counts as enclosed (hysteresis upper edge). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="0.0", ClampMax="1.0"))
-	float EnclosedThreshold = 0.7f;
-
-	/** OcclusionRatio at or below which the owner counts as open again (hysteresis lower edge). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="0.0", ClampMax="1.0"))
-	float OpenThreshold = 0.3f;
-
-	/** Skip re-capturing if the owner hasn't moved far enough since the last capture, to save cost. */
+	/** 前回キャプチャからこの距離以上動くまで再キャプチャしない。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion", meta=(ClampMin="1.0", UIMin="1.0", UIMax="100.0"))
 	float MinCaptureMoveDistance = 10.0f;
 
-	/** True: non-blocking GPU->CPU readback spread across frames. False: blocking readback that stalls the game thread on every capture. */
+	/** true:非同期GPU読み戻し。false:同期読み戻しでゲームスレッドを止める。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Performance")
 	bool bUseAsyncReadback = true;
 
-	/** True: capture and aggregate all 6 faces on every movement trigger. False: round-robin one face per trigger. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Performance")
-	bool bCaptureAllFacesPerTrigger = false;
-
-	/** Actors excluded from every face's depth capture (applied as HiddenActors on all 6 FaceCaptures). */
+	/** 全面の深度キャプチャから除外するアクター。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	TArray<TObjectPtr<AActor>> BlacklistActors;
 
-	/** Excludes particles from the depth captures. */
+	/** 深度キャプチャからパーティクルを除外する。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideParticles = false;
 
-	/** Excludes instanced foliage from the depth captures. */
+	/** 深度キャプチャからインスタンスフォリッジを除外する。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideFoliage = false;
 
-	/** Excludes skeletal meshes from the depth captures. */
+	/** 深度キャプチャからスケルタルメッシュを除外する。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideSkeletalMeshes = false;
 
-	/** Excludes translucent geometry from the depth captures. */
+	/** 深度キャプチャから半透明ジオメトリを除外する。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideTranslucency = false;
 
-	/** Excludes decals from the depth captures. */
+	/** 深度キャプチャからデカールを除外する。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideDecals = false;
 
-	/** Draws the live occlusion ratio/state on screen each sample. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Debug")
-	bool bShowDebug = false;
-
-	/** On-screen size in pixels of the cross-layout cube-face mask panel drawn when bShowDebug is true. */
+	/** bShowDebug時に表示する4x3クロス配置キューブ面マスクの画面サイズ(px)。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Debug")
 	FVector2D DebugMaskDisplaySize = FVector2D(576.0f, 432.0f);
-
-	/** Smoothed occlusion in [0, 1]: 0 is fully open sky, 1 is fully enclosed. Updated every SampleInterval. */
-	UPROPERTY(BlueprintReadOnly, Category="Occlusion")
-	float OcclusionRatio = 0.0f;
-
-	/** OcclusionRatio resolved to a state through the EnclosedThreshold / OpenThreshold hysteresis band. */
-	UPROPERTY(BlueprintReadOnly, Category="Occlusion")
-	bool bIsEnclosed = false;
-
-	/** Broadcast only when bIsEnclosed flips, not on every sample. */
-	UPROPERTY(BlueprintAssignable, Category="Occlusion")
-	FOnEnclosureStateChanged OnEnclosureStateChanged;
 
 protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
+	virtual float SampleRawOcclusion() override;
+
+#if WITH_EDITOR
+	/** エディタでのプロパティ変更を即座にフェイスキャプチャへ反映する。 */
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+#endif
 
 private:
-	/** Cheap periodic step: interpolates OcclusionRatio toward RawOcclusion and evaluates hysteresis. */
-	void UpdateSmoothing();
-
-	/** Event-driven: fires whenever this component's own world transform changes (i.e. the owner moved). */
+	/** オーナーが移動した際に呼ばれるトランスフォーム更新イベント。 */
 	void OnCaptureTransformUpdated(USceneComponent* UpdatedComponent, EUpdateTransformFlags UpdateTransformFlags, ETeleportType Teleport);
 
-	/**
-	 * Captures 1 face (round robin) or all 6 (bCaptureAllFacesPerTrigger) starting from CurrentLocation,
-	 * enqueues the captured face indices into PendingFaceQueue, and then either starts the next async
-	 * readback or, in blocking mode, drains the whole queue synchronously before returning.
-	 */
+	/** EnqueueCaptureで1面を積み、すぐに読み戻しを進める。 */
 	void TriggerCapture(const FVector& CurrentLocation);
 
-	/** Pops the front of PendingFaceQueue and starts its async readback. No-op if a readback is already in flight or the queue is empty. */
-	void StartNextAsyncReadback();
+	/** 現在位置で次の1面をキャプチャし、読み戻し待ちキューへ積む。 */
+	void EnqueueCapture(const FVector& CurrentLocation);
 
-	/** Applies a freshly completed aggregate sample (RawOcclusion/debug mask) and, while still priming, drives the next round-robin capture. */
-	void ConsumeSample(const FCubeOcclusionSample& Sample);
+	/** 設定と実行中の要求から、いま使う読み戻し経路を返す。 */
+	ICubeDepthReadback& GetActiveReadback();
 
-	/** UDebugDrawService callback: draws the bShowDebug cubemap mask panel in the top-left corner. */
+	/** 完了した結果があれば1件だけ消費する。 */
+	void ConsumeReadyResult();
+
+	/** 1フレーム分だけ進める。完了を1件消費し、空いていれば次の面を1件要求する。 */
+	void PumpReadback();
+
+	/** 読み戻し完了サンプルをRawOcclusion/デバッグ表示へ反映する。 */
+	void ApplySample(const FCubeOcclusionSample& Sample);
+
+	/** 画面左上にbShowDebugのキューブマスクパネルを描画する。 */
 	void OnDebugDraw(UCanvas* Canvas, APlayerController* PC);
 
-	/** Pushes a freshly-read FCubeOcclusionSample's mask pixels into DebugMaskTexture, creating it on first use. */
+	/** 読み戻したマスク画素をDebugMaskTextureへ書き込む。 */
 	void UpdateDebugMaskTexture(const FCubeOcclusionSample& Sample);
 
-	/** Draws a debug sphere at this component's location plus one coordinate axes triad per fixed face direction, gated by bShowDebug. */
+	/** 現在位置にデバッグ球と各面方向の座標軸を描画する。 */
 	void DrawDebugCapturePoint();
 
-	/** Applies BlacklistActors and the bHideX show-flag toggles to all 6 FaceCaptures. Called from every TriggerCapture() so runtime edits to those properties take effect. */
+	/** BlacklistActorsと非表示フラグを全6面のキャプチャへ適用する。 */
 	void ApplyCaptureBlacklist();
 
-	/**
-	 * Pushes SkyDistance (as the captures' culling distance) and CubemapResolution (as the face render target
-	 * size) into the rig whenever either has changed, so runtime edits reach the captures instead of
-	 * leaving them on the values baked in at construction / BeginPlay. Mirrors
-	 * AOcclusionBakeVolume::EnsureCaptureRig(), which fixes the same mismatch on the bake side.
-	 */
+	/** SkyDistance/CubemapResolutionの変更をキャプチャリグへ反映する。 */
 	void EnsureCaptureRig();
 
-	/**
-	 * SkyDistance guarded against the values ClampMin cannot stop, since the property is
-	 * BlueprintReadWrite and can be written from anywhere. Zero or negative would make every depth texel
-	 * compare as open (FCubeDepthFaceReduction tests Depth >= SkyDistance) and report the owner as
-	 * permanently open with nothing logged. Read through this everywhere rather than from the property
-	 * directly: SkyDistance feeds both the captures' culling distance and the readback's open-sky
-	 * threshold, and guarding only one of the two would leave the culling distance below the threshold,
-	 * which EnsureCaptureRig() was added to prevent.
-	 */
+	/** SkyDistanceを1.0以上にクランプした実効値。 */
 	float GetEffectiveSkyDistance() const;
 
-	// Sized by a literal rather than NumCubeFaces because UHT parses the length of a reflected fixed-size
-	// array itself and does not resolve constants from other headers. The two must stay equal; the
-	// FCubeFaceCaptureRig helpers these are passed to take a reference to a NumCubeFaces array, so a
-	// mismatch is a compile error rather than something that reaches runtime.
+	/** 6方向固定のシーンキャプチャコンポーネント。 */
 	UPROPERTY()
 	TObjectPtr<USceneCaptureComponent2D> FaceCaptures[NumCubeFaces];
 
-	/** Depth targets the six face captures render into, re-created when CubemapResolution changes. */
+	/** 6面分の深度レンダーターゲット。CubemapResolution変更時に再生成。 */
 	UPROPERTY()
 	TObjectPtr<UTextureRenderTarget2D> FaceRenderTargets[NumCubeFaces];
 
-	/** Transient texture the debug cross image is uploaded to. Only kept current while bShowDebug is on. */
+	/** デバッグクロス画像のアップロード先テクスチャ。bShowDebug時のみ更新。 */
 	UPROPERTY()
 	TObjectPtr<UTexture2D> DebugMaskTexture;
 
 	FDelegateHandle DebugDrawHandle;
 
-	FTimerHandle SampleTimerHandle;
-
 	FVector LastCaptureLocation = FVector::ZeroVector;
 
-	/** Last measured raw occlusion (1 - open-sky fraction) from the most recently completed readback. */
+	/** 直近の読み戻しから得た生の遮蔽値(1-開放率)。 */
 	float RawOcclusion = 0.0f;
 
-	/** Non-blocking RHI readback state machine for the current/most recent single-face capture. Only driven when bUseAsyncReadback is true. */
+	/** 非同期GPU読み戻しの状態マシン。bUseAsyncReadback時のみ駆動。 */
 	FCubeDepthAsyncReadback AsyncReadback;
 
-	/** Shared 6-face aggregation state, fed by both the synchronous (FCubeDepthSyncReadback) and asynchronous (AsyncReadback) readback paths. */
+	/** ゲームスレッドを止める同期GPU読み戻し。bUseAsyncReadbackがfalseの間の経路。 */
+	FCubeDepthSyncReadback SyncReadback;
+
+	/** 同期/非同期読み戻し共通の6面集約状態。 */
 	FCubeFaceAggregator Aggregator;
 
-	/** Face indices captured but not yet read back. Async mode drains this one face at a time across ticks; sync mode drains it fully inside TriggerCapture. */
+	/** キャプチャ済みで未読み戻しのface番号キュー。 */
 	TArray<int32> PendingFaceQueue;
 
-	/** Index into FaceCaptures/FaceRenderTargets of the next face to capture in round-robin mode (0..5). */
+	/** ラウンドロビンで次にキャプチャするface番号(0-5)。 */
 	int32 NextFaceToCapture = 0;
 
-	/** Counts completed faces during the BeginPlay priming pass, before movement-gated capture takes over. */
+	/** BeginPlayのプライミングで完了したface数。 */
 	int32 PrimeFacesCompleted = 0;
 
-	/** True once all 6 faces have been captured at least once (BeginPlay priming pass complete). */
+	/** 6面すべてを1回キャプチャ済み(プライミング完了)。 */
 	bool bInitialPrimeComplete = false;
 
-	// Resolution and sky distance the rig was last configured with, compared against the editable
-	// properties by EnsureCaptureRig() so edits made after BeginPlay take effect.
+	/** リグへ最後に適用した解像度と空距離(差分検出用)。 */
 	int32 CachedRigResolution = 0;
 	float CachedRigSkyDistance = 0.0f;
 };

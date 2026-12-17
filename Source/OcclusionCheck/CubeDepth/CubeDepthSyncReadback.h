@@ -3,24 +3,27 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "CubeDepth/CubeDepthReadback.h"
 
 class UTextureRenderTarget2D;
 class FCubeFaceAggregator;
 
-/**
- * Blocking single-face readback, used when URuntimeOcclusionCheckComponent::bUseAsyncReadback is false.
- * Replaces the retired cube-based FCubeDepthReadback::Sample: reads back one
- * USceneCaptureComponent2D face's depth target and feeds it into a shared FCubeFaceAggregator, rather
- * than reading all 6 faces of a USceneCaptureComponentCube in one call.
- *
- * Game-thread only; ReadLinearColorPixels blocks until the GPU copy completes.
- */
-class OCCLUSIONCHECK_API FCubeDepthSyncReadback
+/** 同期方式で1面ずつデプスをリードバックし、共有Aggregatorへ集計する(ゲームスレッド専用)。 */
+class OCCLUSIONCHECK_API FCubeDepthSyncReadback : public ICubeDepthReadback
 {
 public:
-	/**
-	 * @param FaceTarget  The 2D render target most recently populated by CaptureScene() (format PF_R32_FLOAT).
-	 * @param FaceIndex   ECubeFace index (0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z) FaceTarget was captured for.
-	 */
+	/** 指定FaceIndex面のデプスターゲットを読み取り、Aggregatorへ集計する。 */
 	static void SampleFace(UTextureRenderTarget2D* FaceTarget, int32 FaceIndex, float SkyDistance, bool bBuildMask, FCubeFaceAggregator& Aggregator);
+
+	virtual void RequestFace(int32 FaceIndex, UTextureRenderTarget2D* FaceTarget, float SkyDistance, bool bBuildMask, FCubeFaceAggregator& Aggregator) override;
+	virtual bool IsRequestInFlight() const override { return false; }
+	virtual void Poll() override {}
+	virtual bool HasResult() const override { return bHasResult; }
+	virtual FCubeOcclusionSample TakeResult() override;
+
+private:
+	/** RequestFaceがその場で読み切った集計結果。TakeResultで取り出す。 */
+	FCubeOcclusionSample PendingResult;
+
+	bool bHasResult = false;
 };

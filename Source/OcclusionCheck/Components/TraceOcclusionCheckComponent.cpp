@@ -1,49 +1,92 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Components/TraceOcclusionCheckComponent.h"
+#include "Trace/DefaultTraceDirections.h"
+#if WITH_EDITOR
 #include "Trace/SphereTraceDirections.h"
-#include "TimerManager.h"
+#include "UObject/ObjectSaveContext.h"
+#include "UObject/UnrealType.h"
+#endif
 #include "Engine/World.h"
-#include "Engine/Engine.h"
 #include "DrawDebugHelpers.h"
 #include "GameFramework/Actor.h"
 
-DEFINE_LOG_CATEGORY(LogTraceOcclusion);
-
 UTraceOcclusionCheckComponent::UTraceOcclusionCheckComponent()
 {
-	PrimaryComponentTick.bCanEverTick = false;
+	CachedDirections.Append(DefaultTraceDirections::Values, UE_ARRAY_COUNT(DefaultTraceDirections::Values));
 }
 
 void UTraceOcclusionCheckComponent::BeginPlay()
 {
 	Super::BeginPlay();
 
-	EnsureDirections();
+	if (CachedDirections.Num() != NumTraceDirections)
+	{
+		UE_LOG(LogTemp, Error, TEXT("%s: Trace directions are not prepared. Save the component in the editor before running."), *GetPathName());
+		return;
+	}
 
-	UpdateSmoothing();
-
-	GetWorld()->GetTimerManager().SetTimer(SampleTimerHandle, this, &UTraceOcclusionCheckComponent::UpdateSmoothing, SampleInterval, true);
+	StartSampling();
 }
 
 void UTraceOcclusionCheckComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	GetWorld()->GetTimerManager().ClearTimer(SampleTimerHandle);
+	StopSampling();
 
 	Super::EndPlay(EndPlayReason);
 }
 
-void UTraceOcclusionCheckComponent::EnsureDirections()
+void UTraceOcclusionCheckComponent::OnRegister()
 {
-	// Clamped once and used for both the comparison and the generation: NumTraceDirections is
-	// BlueprintReadWrite, so a value below the ClampMin can still reach us, and comparing against a
-	// clamped count while generating an unclamped one would regenerate the set on every sample.
-	const int32 DesiredCount = FMath::Max(4, NumTraceDirections);
-	if (CachedDirections.Num() != DesiredCount)
+	Super::OnRegister();
+#if WITH_EDITOR
+	if (GetWorld() && !GetWorld()->IsGameWorld())
 	{
-		FSphereTraceDirections::Generate(DesiredCount, CachedDirections);
+		RebuildDirections();
 	}
+#endif
 }
+
+#if WITH_EDITOR
+void UTraceOcclusionCheckComponent::RebuildDirections()
+{
+	if (IsRunningGame() || (GetWorld() && GetWorld()->IsGameWorld()))
+	{
+		return;
+	}
+	NumTraceDirections = FMath::Max(4, NumTraceDirections);
+	FSphereTraceDirections::Generate(NumTraceDirections, CachedDirections);
+}
+
+void UTraceOcclusionCheckComponent::PostLoad()
+{
+	Super::PostLoad();
+	RebuildDirections();
+}
+
+void UTraceOcclusionCheckComponent::PreSave(FObjectPreSaveContext SaveContext)
+{
+	RebuildDirections();
+	Super::PreSave(SaveContext);
+}
+
+void UTraceOcclusionCheckComponent::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	// Super側でコンポーネントが再構築される前に更新する。
+	RebuildDirections();
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+}
+
+bool UTraceOcclusionCheckComponent::CanEditChange(const FProperty* InProperty) const
+{
+	if (InProperty && InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(UTraceOcclusionCheckComponent, NumTraceDirections)
+		&& (IsRunningGame() || (GetWorld() && GetWorld()->IsGameWorld())))
+	{
+		return false;
+	}
+	return Super::CanEditChange(InProperty);
+}
+#endif
 
 FCollisionQueryParams UTraceOcclusionCheckComponent::MakeQueryParams() const
 {
@@ -65,82 +108,49 @@ FCollisionQueryParams UTraceOcclusionCheckComponent::MakeQueryParams() const
 	return QueryParams;
 }
 
-void UTraceOcclusionCheckComponent::UpdateSmoothing()
+float UTraceOcclusionCheckComponent::SampleRawOcclusion()
 {
-	EnsureDirections();
-
-	float RawOcclusion;
-
 	if (!bUseAsyncTrace)
 	{
-		// bUseAsyncTrace is BlueprintReadWrite, so a batch may have completed after a switch to this path
-		// and would otherwise sit unclaimed in the sampler. Discard it here rather than letting a later
-		// switch back to async hand the smoother a ratio measured wherever the owner used to be.
+		// 非同期から切り替えた直後に残ったバッチを捨て、同期の線分が上書きされないようにする。
 		if (TraceSampler.HasResult())
 		{
 			TraceSampler.TakeResult();
 		}
 
-		RawOcclusion = TraceSampler.SampleSync(*GetWorld(), GetComponentLocation(), CachedDirections, TraceDistance, TraceChannel, MakeQueryParams());
-		LastRawOcclusion = RawOcclusion;
+		LastRawOcclusion = TraceSampler.SampleSync(*GetWorld(), GetComponentLocation(), CachedDirections, TraceDistance, TraceChannel, MakeQueryParams());
+		return LastRawOcclusion;
 	}
-	else
+
+	if (TraceSampler.HasResult())
 	{
-		if (TraceSampler.HasResult())
-		{
-			LastRawOcclusion = TraceSampler.TakeResult();
-		}
-
-		if (!TraceSampler.IsBatchInFlight())
-		{
-			TraceSampler.StartAsyncBatch(*GetWorld(), GetComponentLocation(), CachedDirections, TraceDistance, TraceChannel, MakeQueryParams());
-		}
-
-		RawOcclusion = LastRawOcclusion;
+		LastRawOcclusion = TraceSampler.TakeResult();
 	}
 
-	const bool bEnclosureChanged = FOcclusionSmoothing::UpdateRatioAndEnclosure(RawOcclusion, SampleInterval, SmoothingSpeed, EnclosedThreshold, OpenThreshold, OcclusionRatio, bIsEnclosed);
-
-	// Both values are read after the update so the pair is a consistent snapshot, matching
-	// URuntimeOcclusionCheckComponent::UpdateSmoothing().
-	UE_LOG(LogTraceOcclusion, Verbose, TEXT("OcclusionRatio=%.2f bIsEnclosed=%d"), OcclusionRatio, bIsEnclosed);
-
-	if (bEnclosureChanged)
+	if (!TraceSampler.IsBatchInFlight())
 	{
-		UE_LOG(LogTraceOcclusion, Log, TEXT("Enclosure state changed: %s"), bIsEnclosed ? TEXT("Enclosed") : TEXT("Open"));
-		OnEnclosureStateChanged.Broadcast(bIsEnclosed);
+		TraceSampler.StartAsyncBatch(*GetWorld(), GetComponentLocation(), CachedDirections, TraceDistance, TraceChannel, MakeQueryParams());
 	}
 
-	if (bShowDebug && GEngine)
-	{
-		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), SampleInterval * 1.5f, FColor::Cyan,
-			FString::Printf(TEXT("OcclusionRatio=%.2f  %s  Traces=%d"), OcclusionRatio, bIsEnclosed ? TEXT("ENCLOSED") : TEXT("OPEN"), CachedDirections.Num()));
-	}
-
-	DrawDebugTraces();
+	return LastRawOcclusion;
 }
 
-void UTraceOcclusionCheckComponent::DrawDebugTraces() const
+FString UTraceOcclusionCheckComponent::GetDebugDetail() const
 {
-	if (!bShowDebug)
-	{
-		return;
-	}
+	return FString::Printf(TEXT("  Traces=%d"), CachedDirections.Num());
+}
 
+void UTraceOcclusionCheckComponent::DrawMethodDebug() const
+{
 	UWorld* World = GetWorld();
 	if (World == nullptr)
 	{
 		return;
 	}
 
-	const FVector Origin = GetComponentLocation();
-	const FCollisionQueryParams QueryParams = MakeQueryParams();
-
-	for (const FVector& Direction : CachedDirections)
+	for (const FTraceOcclusionLine& Line : TraceSampler.GetLastLines())
 	{
-		const FVector End = Origin + Direction * TraceDistance;
-		const bool bBlocked = World->LineTraceTestByChannel(Origin, End, TraceChannel, QueryParams);
-
-		DrawDebugLine(World, Origin, End, bBlocked ? FColor::Red : FColor::Green, false, SampleInterval * 1.5f, 0, 1.0f);
+		DrawDebugLine(World, Line.Start, Line.End, Line.bBlocked ? FColor::Red : FColor::Green,
+			false, SampleInterval * 1.5f, 0, 1.0f);
 	}
 }

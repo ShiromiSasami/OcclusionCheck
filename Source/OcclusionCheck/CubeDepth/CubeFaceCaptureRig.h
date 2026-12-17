@@ -12,33 +12,27 @@ class UTextureRenderTarget2D;
 class UObject;
 class AActor;
 
-/**
- * Shared setup/configuration logic for a rig of 6 world-axis-fixed USceneCaptureComponent2D's used as a
- * cube-face depth capture (0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z), matching SceneCaptureRendering.cpp's
- * CalcCubeFaceTransform so the fixed rotations line up with the FaceIndex convention used by
- * FCubeDepthFaceReduction. Used by both URuntimeOcclusionCheckComponent and AOcclusionBakeVolume
- * so the two don't duplicate cube-rig setup.
- */
+/** 6面固定回転のSceneCaptureComponent2Dキューブリグに共通の設定処理。 */
 struct OCCLUSIONCHECK_API FCubeFaceCaptureRig
 {
 	static const FVector& GetFaceForward(int32 FaceIndex);
 	static const FVector& GetFaceUp(int32 FaceIndex);
 	static FRotator GetFaceRotation(int32 FaceIndex);
 
-	/** Sets CaptureSource/bCaptureEveryFrame/bCaptureOnMovement/MaxViewDistanceOverride/FOVAngle on a freshly created face capture. */
+	/** 新規作成した面キャプチャにCaptureSource等の既定値を設定する。 */
 	static void ConfigureFaceCaptureDefaults(USceneCaptureComponent2D* Capture, float SkyDistance);
 
-	/** Attaches Capture to AttachParent (snap, no scale) and sets its fixed absolute world rotation for FaceIndex. */
+	/** CaptureをAttachParentへ付与し、FaceIndexに応じた固定ワールド回転を設定する。 */
 	static void AttachAndOrientFaceCapture(USceneCaptureComponent2D* Capture, USceneComponent* AttachParent, int32 FaceIndex);
 
-	/** Creates and initializes a PF_R32_FLOAT depth render target of Resolution x Resolution, outered to Outer. */
+	/** Outerを所有者にResolution四方のPF_R32_FLOATデプスRTを作成する。 */
 	static UTextureRenderTarget2D* CreateDepthRenderTarget(UObject* Outer, int32 Resolution);
 
-	/** Applies BlacklistActors and the bHideX show-flag toggles to a single face capture. */
+	/** BlacklistActorsと非表示フラグ群を1つの面キャプチャへ適用する。 */
 	static void ApplyBlacklistToCapture(USceneCaptureComponent2D* Capture, const TArray<TObjectPtr<AActor>>& BlacklistActors,
 		bool bHideParticles, bool bHideFoliage, bool bHideSkeletalMeshes, bool bHideTranslucency, bool bHideDecals);
 
-	/** Applies BlacklistActors and the bHideX show-flag toggles to all 6 faces of a rig. */
+	/** BlacklistActorsと非表示フラグ群をリグの6面全てへ適用する。 */
 	static void ApplyBlacklistToAllFaces(TObjectPtr<USceneCaptureComponent2D> (&FaceCaptures)[NumCubeFaces], const TArray<TObjectPtr<AActor>>& BlacklistActors,
 		bool bHideParticles, bool bHideFoliage, bool bHideSkeletalMeshes, bool bHideTranslucency, bool bHideDecals);
 };

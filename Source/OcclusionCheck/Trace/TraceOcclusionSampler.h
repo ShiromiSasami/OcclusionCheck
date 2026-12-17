@@ -8,45 +8,47 @@
 class UWorld;
 struct FCollisionQueryParams;
 
-/**
- * Fires line traces along a caller-supplied set of directions from an origin and reports the
- * fraction of them that were blocked. Both a blocking synchronous path and a non-blocking
- * asynchronous path are provided so callers can choose per frame budget.
- *
- * Game-thread only: async trace completion callbacks are resolved on the game thread as part of
- * UWorld's tick, so this class does no locking.
- */
+/** トレース1本の結果。デバッグ描画が計測をやり直さずに済むよう、線分ごと保持する。 */
+struct FTraceOcclusionLine
+{
+	FVector Start = FVector::ZeroVector;
+	FVector End = FVector::ZeroVector;
+	bool bBlocked = false;
+};
+
+/** 原点から複数方向へラインをトレースし、遮蔽された割合を返す。同期・非同期の両経路を提供。 */
 class OCCLUSIONCHECK_API FTraceOcclusionSampler
 {
 public:
 	FTraceOcclusionSampler();
 	~FTraceOcclusionSampler();
 
-	/**
-	 * Synchronous. Traces from Origin along each direction in Directions for TraceDistance, and
-	 * returns the blocked fraction [0,1]. Returns 0.0 (fully open) if Directions is empty.
-	 */
+	/** 同期版。OriginからDirections各方向へTraceDistance分トレースし、遮蔽率 [0,1] を返す。 */
 	float SampleSync(const UWorld& World, const FVector& Origin, const TArray<FVector>& Directions,
-		float TraceDistance, ECollisionChannel TraceChannel, const FCollisionQueryParams& Params) const;
+		float TraceDistance, ECollisionChannel TraceChannel, const FCollisionQueryParams& Params);
 
-	/** Asynchronous. Issues one batch. Does nothing while IsBatchInFlight() is true, or if Directions is empty. */
+	/** 非同期版。1バッチ分のトレースを発行する。 */
 	void StartAsyncBatch(UWorld& World, const FVector& Origin, const TArray<FVector>& Directions,
 		float TraceDistance, ECollisionChannel TraceChannel, const FCollisionQueryParams& Params);
 
-	/** True from StartAsyncBatch() until every trace in that batch has returned. */
+	/** バッチが発行中でまだ全トレースが返っていないか。 */
 	bool IsBatchInFlight() const;
 
-	/** True once a completed result is waiting to be taken. */
+	/** 完了した結果が受け取り待ちか。 */
 	bool HasResult() const;
 
-	/** Takes and clears the most recently completed batch's blocked fraction [0,1]. Only valid when HasResult() is true. */
+	/** 直近完了バッチの遮蔽率 [0,1] を取り出してクリアする。 */
 	float TakeResult();
+
+	/** 直近に完了した計測のトレース1本ごとの結果。描画専用で、遮蔽率の算出には使わない。 */
+	const TArray<FTraceOcclusionLine>& GetLastLines() const { return LastLines; }
 
 private:
 	struct FTraceBatch;
 
-	// Held by TSharedPtr, bound into the async trace delegate via CreateSP(), so an in-flight batch
-	// doesn't dangle if this sampler is destroyed before every trace in it has returned; see the .cpp
-	// for details.
+	/** TSharedPtrで保持し、サンプラー破棄後もダングリングしないようCreateSP()経由で束縛する。 */
 	TSharedPtr<FTraceBatch> CurrentBatch;
+
+	/** 最後に完了した計測の線分。発行に失敗したトレースは含まれないので本数から遮蔽率は出せない。 */
+	TArray<FTraceOcclusionLine> LastLines;
 };

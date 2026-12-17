@@ -1,7 +1,6 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Components/RuntimeOcclusionCheckComponent.h"
-#include "CubeDepth/CubeDepthSyncReadback.h"
 #include "CubeDepth/CubeFaceCaptureRig.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -9,16 +8,14 @@
 #include "Engine/Canvas.h"
 #include "Debug/DebugDrawService.h"
 #include "DrawDebugHelpers.h"
-#include "TimerManager.h"
 #include "Engine/World.h"
 #include "Engine/Engine.h"
 #include "RenderingThread.h"
 
-DEFINE_LOG_CATEGORY(LogRuntimeOcclusion);
-
 URuntimeOcclusionCheckComponent::URuntimeOcclusionCheckComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bStartWithTickEnabled = false;
 
 	FaceCaptures[0] = CreateDefaultSubobject<USceneCaptureComponent2D>(TEXT("DepthCapture_PosX"));
 	FaceCaptures[1] = CreateDefaultSubobject<USceneCaptureComponent2D>(TEXT("DepthCapture_NegX"));
@@ -42,11 +39,13 @@ void URuntimeOcclusionCheckComponent::BeginPlay()
 		FCubeFaceCaptureRig::AttachAndOrientFaceCapture(FaceCaptures[FaceIndex], this, FaceIndex);
 	}
 
+	ApplyCaptureBlacklist();
+
 	TriggerCapture(GetComponentLocation());
 
 	TransformUpdated.AddUObject(this, &URuntimeOcclusionCheckComponent::OnCaptureTransformUpdated);
 
-	GetWorld()->GetTimerManager().SetTimer(SampleTimerHandle, this, &URuntimeOcclusionCheckComponent::UpdateSmoothing, SampleInterval, true);
+	StartSampling();
 
 	DebugDrawHandle = UDebugDrawService::Register(TEXT("Game"), FDebugDrawDelegate::CreateUObject(this, &URuntimeOcclusionCheckComponent::OnDebugDraw));
 }
@@ -54,13 +53,11 @@ void URuntimeOcclusionCheckComponent::BeginPlay()
 void URuntimeOcclusionCheckComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	UDebugDrawService::Unregister(DebugDrawHandle);
-	GetWorld()->GetTimerManager().ClearTimer(SampleTimerHandle);
+	StopSampling();
 	TransformUpdated.RemoveAll(this);
 
 	if (AsyncReadback.IsRequestInFlight())
 	{
-		// A render command holding a raw pointer to AsyncReadback (and to this component's
-		// FaceRenderTargets resource) may still be queued; flush before the component is destroyed.
 		FlushRenderingCommands();
 	}
 
@@ -71,36 +68,13 @@ void URuntimeOcclusionCheckComponent::TickComponent(float DeltaTime, ELevelTick 
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
-	// A request already in flight keeps being driven even after bUseAsyncReadback is turned off at
-	// runtime: its reduce command writes Aggregator from the render thread, and abandoning it here would
-	// leave the blocking path in TriggerCapture() writing the same aggregator concurrently.
-	if (!bUseAsyncReadback && !AsyncReadback.IsRequestInFlight())
-	{
-		return;
-	}
-
-	AsyncReadback.Poll();
-
-	if (AsyncReadback.HasResult())
-	{
-		ConsumeSample(AsyncReadback.TakeResult());
-
-		// Only chain another async readback while the component is still in async mode. After a runtime
-		// switch to blocking, letting the chain continue would keep the component on the async path
-		// indefinitely; stopping here lets the next TriggerCapture() drain the queue synchronously,
-		// which is now safe because no reduce command is left touching Aggregator.
-		if (bUseAsyncReadback)
-		{
-			StartNextAsyncReadback();
-		}
-	}
+	PumpReadback();
 }
 
 void URuntimeOcclusionCheckComponent::OnCaptureTransformUpdated(USceneComponent* UpdatedComponent, EUpdateTransformFlags UpdateTransformFlags, ETeleportType Teleport)
 {
 	if (!bInitialPrimeComplete)
 	{
-		// Priming drives its own capture sequence; ignore movement until it's done.
 		return;
 	}
 
@@ -114,113 +88,85 @@ void URuntimeOcclusionCheckComponent::OnCaptureTransformUpdated(USceneComponent*
 
 void URuntimeOcclusionCheckComponent::TriggerCapture(const FVector& CurrentLocation)
 {
-	// Refresh the debug gizmo only on real capture events (before this trigger's captures/readback run),
-	// instead of every SampleInterval timer tick.
+	EnqueueCapture(CurrentLocation);
+
+	PumpReadback();
+}
+
+void URuntimeOcclusionCheckComponent::EnqueueCapture(const FVector& CurrentLocation)
+{
 	DrawDebugCapturePoint();
 
 	LastCaptureLocation = CurrentLocation;
 
-	// Re-applied per trigger rather than once at BeginPlay: every blacklist property is BlueprintReadWrite
-	// and editable in the details panel, so a change made after BeginPlay would otherwise never reach the
-	// face captures. Six HiddenActors assignments and five show-flag writes are negligible next to the
-	// scene captures this trigger is about to issue. AOcclusionBakeVolume::EnsureCaptureRig() re-applies
-	// its own settings between bakes for the same reason.
-	ApplyCaptureBlacklist();
 	EnsureCaptureRig();
 
-	if (bCaptureAllFacesPerTrigger)
-	{
-		for (int32 FaceIndex = 0; FaceIndex < NumCubeFaces; ++FaceIndex)
-		{
-			FaceCaptures[FaceIndex]->CaptureScene();
-			PendingFaceQueue.AddUnique(FaceIndex);
-		}
-	}
-	else
-	{
-		FaceCaptures[NextFaceToCapture]->CaptureScene();
-		PendingFaceQueue.AddUnique(NextFaceToCapture);
-		NextFaceToCapture = (NextFaceToCapture + 1) % NumCubeFaces;
-	}
-
-	// bUseAsyncReadback is BlueprintReadWrite and can be flipped mid-play, so the mode this trigger
-	// actually runs in also depends on whether an async request is still outstanding: the blocking drain
-	// below writes Aggregator from the game thread, which must not overlap an in-flight reduce command
-	// writing it from the render thread. TickComponent() keeps polling until that request clears, and
-	// this trigger stays on the async path until it does.
-	if (bUseAsyncReadback || AsyncReadback.IsRequestInFlight())
-	{
-		StartNextAsyncReadback();
-	}
-	else
-	{
-		// Blocking mode never leaves work queued across frames; drain everything captured above now.
-		while (PendingFaceQueue.Num() > 0)
-		{
-			const int32 FaceIndex = PendingFaceQueue[0];
-			PendingFaceQueue.RemoveAt(0);
-			// The mask is debug-only output, and building it costs a branch, a cell-coordinate computation
-			// and an FColor store per texel in ReduceFace, plus two copies of the whole cross image per
-			// readback. bShowDebug is off by default, so asking for it unconditionally would spend all of
-			// that on every capture in normal use. The aggregator handles the flag changing at runtime:
-			// it allocates the mask on the first submission that asks for one.
-			FCubeDepthSyncReadback::SampleFace(FaceRenderTargets[FaceIndex], FaceIndex, GetEffectiveSkyDistance(), /*bBuildMask=*/bShowDebug, Aggregator);
-			ConsumeSample(Aggregator.GetSample());
-		}
-	}
+	FaceCaptures[NextFaceToCapture]->CaptureScene();
+	PendingFaceQueue.AddUnique(NextFaceToCapture);
+	NextFaceToCapture = (NextFaceToCapture + 1) % NumCubeFaces;
 }
 
-void URuntimeOcclusionCheckComponent::StartNextAsyncReadback()
+ICubeDepthReadback& URuntimeOcclusionCheckComponent::GetActiveReadback()
 {
-	if (AsyncReadback.IsRequestInFlight() || PendingFaceQueue.Num() == 0)
-	{
-		return;
-	}
+	const bool bAsyncPath = bUseAsyncReadback || AsyncReadback.IsRequestInFlight();
 
-	const int32 FaceIndex = PendingFaceQueue[0];
-	PendingFaceQueue.RemoveAt(0);
-	AsyncReadback.RequestFaceReadback(FaceIndex, FaceRenderTargets[FaceIndex], GetEffectiveSkyDistance(), /*bBuildMask=*/bShowDebug, Aggregator);
+	return bAsyncPath ? static_cast<ICubeDepthReadback&>(AsyncReadback) : static_cast<ICubeDepthReadback&>(SyncReadback);
 }
 
-void URuntimeOcclusionCheckComponent::ConsumeSample(const FCubeOcclusionSample& Sample)
+void URuntimeOcclusionCheckComponent::ConsumeReadyResult()
+{
+	ICubeDepthReadback& Readback = GetActiveReadback();
+
+	Readback.Poll();
+
+	if (Readback.HasResult())
+	{
+		ApplySample(Readback.TakeResult());
+	}
+}
+
+void URuntimeOcclusionCheckComponent::PumpReadback()
+{
+	ConsumeReadyResult();
+
+	ICubeDepthReadback& Readback = GetActiveReadback();
+
+	if (!Readback.IsRequestInFlight() && PendingFaceQueue.Num() > 0)
+	{
+		const int32 FaceIndex = PendingFaceQueue[0];
+		PendingFaceQueue.RemoveAt(0);
+		Readback.RequestFace(FaceIndex, FaceRenderTargets[FaceIndex], GetEffectiveSkyDistance(), /*bBuildMask=*/bShowDebug, Aggregator);
+	}
+
+	SetComponentTickEnabled(Readback.IsRequestInFlight() || Readback.HasResult() || PendingFaceQueue.Num() > 0);
+}
+
+void URuntimeOcclusionCheckComponent::ApplySample(const FCubeOcclusionSample& Sample)
 {
 	RawOcclusion = 1.0f - Sample.OpenFraction;
 	UpdateDebugMaskTexture(Sample);
 
 	if (!bInitialPrimeComplete)
 	{
-		// Prime all 6 faces once up front (regardless of movement) so a stationary spawn inside an
-		// enclosed space is reported correctly from the start, instead of waiting on however many
-		// movement-triggered captures it takes to cycle through every face.
 		++PrimeFacesCompleted;
 		if (PrimeFacesCompleted >= NumCubeFaces)
 		{
 			bInitialPrimeComplete = true;
 		}
-		else if (!bCaptureAllFacesPerTrigger && PendingFaceQueue.Num() == 0 && !AsyncReadback.IsRequestInFlight())
+		else if (PendingFaceQueue.Num() == 0 && !AsyncReadback.IsRequestInFlight())
 		{
-			// Round-robin priming only: a burst trigger already queued/is queuing all 6 faces on its
-			// own, so only round-robin (one face per trigger) needs this to keep driving itself.
-			TriggerCapture(GetComponentLocation());
+			EnqueueCapture(GetComponentLocation());
 		}
 	}
 }
 
 void URuntimeOcclusionCheckComponent::UpdateDebugMaskTexture(const FCubeOcclusionSample& Sample)
 {
-	// Only OnDebugDraw consumes DebugMaskTexture, so there is nothing to keep current while debug
-	// drawing is off. Checked here rather than relying on the mask being empty: turning bShowDebug off
-	// leaves whatever the aggregator last built still allocated, and without this the component would
-	// go on uploading that stale image to the GPU on every readback.
 	if (!bShowDebug)
 	{
 		return;
 	}
 
-	// The dimensions and the pixel array are filled in by FCubeFaceAggregator and always move together,
-	// but this is the one consumer that copies MaskWidth * MaskHeight bytes out of the array, so it
-	// verifies the pair rather than trusting it: an empty array would make GetData() null and a short
-	// one would read past its end.
 	if (!Sample.HasConsistentMask())
 	{
 		return;
@@ -280,26 +226,9 @@ void URuntimeOcclusionCheckComponent::OnDebugDraw(UCanvas* Canvas, APlayerContro
 	Canvas->DrawText(GEngine->GetSmallFont(), TEXT("Occlusion Mask (green=open, red=occluded)"), OriginX, OriginY - 16.0f);
 }
 
-void URuntimeOcclusionCheckComponent::UpdateSmoothing()
+float URuntimeOcclusionCheckComponent::SampleRawOcclusion()
 {
-	const bool bEnclosureChanged = FOcclusionSmoothing::UpdateRatioAndEnclosure(RawOcclusion, SampleInterval, SmoothingSpeed, EnclosedThreshold, OpenThreshold, OcclusionRatio, bIsEnclosed);
-
-	// Both values are read after the update so the pair is a consistent snapshot: logging the
-	// pre-update enclosure state next to the post-update ratio contradicted the "Enclosure state
-	// changed" line on the very tick the state flipped.
-	UE_LOG(LogRuntimeOcclusion, Verbose, TEXT("OcclusionRatio=%.2f bIsEnclosed=%d"), OcclusionRatio, bIsEnclosed);
-
-	if (bEnclosureChanged)
-	{
-		UE_LOG(LogRuntimeOcclusion, Log, TEXT("Enclosure state changed: %s"), bIsEnclosed ? TEXT("Enclosed") : TEXT("Open"));
-		OnEnclosureStateChanged.Broadcast(bIsEnclosed);
-	}
-
-	if (bShowDebug && GEngine)
-	{
-		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), SampleInterval * 1.5f, FColor::Cyan,
-			FString::Printf(TEXT("OcclusionRatio=%.2f  %s"), OcclusionRatio, bIsEnclosed ? TEXT("ENCLOSED") : TEXT("OPEN")));
-	}
+	return RawOcclusion;
 }
 
 void URuntimeOcclusionCheckComponent::DrawDebugCapturePoint()
@@ -330,23 +259,10 @@ float URuntimeOcclusionCheckComponent::GetEffectiveSkyDistance() const
 
 void URuntimeOcclusionCheckComponent::EnsureCaptureRig()
 {
-	// ClampMin keeps the details panel honest, but CubemapResolution is BlueprintReadWrite and can be
-	// written from anywhere, so the render target size is guarded here too.
 	const int32 DesiredResolution = FMath::Max(1, CubemapResolution);
 
 	if (!FMath::IsNearlyEqual(CachedRigSkyDistance, GetEffectiveSkyDistance()))
 	{
-		// MaxViewDistanceOverride is set once in the constructor, from the default SkyDistance. Without
-		// this the captures would keep culling at that default while FCubeDepthSyncReadback /
-		// FCubeDepthAsyncReadback compare against the edited SkyDistance.
-		//
-		// MaxViewDistanceOverride is only a culling distance here, not a projection far clip: that needs
-		// bFiniteFarPlane as well (Renderer/Private/SceneCaptureRendering.cpp), which this rig does not
-		// set, so the projection keeps its default reversed-Z infinite far plane and a texel with nothing
-		// drawn in it reads as infinitely far -- open, whatever the threshold is. What the two values must
-		// satisfy is therefore culling distance >= threshold: let the culling distance fall below it and
-		// the geometry in the gap is culled away, reads as open, and the owner drifts open with nothing
-		// logged. Keeping them equal is simply the choice that wastes nothing.
 		for (int32 FaceIndex = 0; FaceIndex < NumCubeFaces; ++FaceIndex)
 		{
 			FCubeFaceCaptureRig::ConfigureFaceCaptureDefaults(FaceCaptures[FaceIndex], GetEffectiveSkyDistance());
@@ -356,10 +272,7 @@ void URuntimeOcclusionCheckComponent::EnsureCaptureRig()
 
 	if (CachedRigResolution != DesiredResolution)
 	{
-		// Deferred while a readback is in flight: its render command holds a raw pointer to the current
-		// target's render resource, which replacing the target here would leave dangling. The next
-		// trigger picks the change up once that request has drained.
-		if (!bUseAsyncReadback || !AsyncReadback.IsRequestInFlight())
+		if (!AsyncReadback.IsRequestInFlight())
 		{
 			for (int32 FaceIndex = 0; FaceIndex < NumCubeFaces; ++FaceIndex)
 			{
@@ -375,3 +288,12 @@ void URuntimeOcclusionCheckComponent::ApplyCaptureBlacklist()
 {
 	FCubeFaceCaptureRig::ApplyBlacklistToAllFaces(FaceCaptures, BlacklistActors, bHideParticles, bHideFoliage, bHideSkeletalMeshes, bHideTranslucency, bHideDecals);
 }
+
+#if WITH_EDITOR
+void URuntimeOcclusionCheckComponent::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+
+	ApplyCaptureBlacklist();
+}
+#endif

@@ -8,9 +8,7 @@
 
 namespace
 {
-	// Forward/up per ECubeFace index (0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z), matching
-	// SceneCaptureRendering.cpp's CalcCubeFaceTransform so the 6 fixed-rotation 2D captures line up
-	// exactly with the FaceIndex convention used by FCubeDepthFaceReduction.
+	// 各面(0=+X,1=-X,2=+Y,3=-Y,4=+Z,5=-Z)固定回転の前方・上方向ベクトル。
 	const FVector GFaceForward[NumCubeFaces] = {
 		FVector(1.0f, 0.0f, 0.0f), FVector(-1.0f, 0.0f, 0.0f),
 		FVector(0.0f, 1.0f, 0.0f), FVector(0.0f, -1.0f, 0.0f),
@@ -40,9 +38,6 @@ FRotator FCubeFaceCaptureRig::GetFaceRotation(int32 FaceIndex)
 
 void FCubeFaceCaptureRig::ConfigureFaceCaptureDefaults(USceneCaptureComponent2D* Capture, float SkyDistance)
 {
-	// Checked here rather than trusting the caller, the way FCubeDepthSyncReadback::SampleFace() checks its
-	// render target: these are public API, and a rig that failed to create one of its six faces should lose
-	// that face's configuration, not the whole call.
 	if (Capture == nullptr)
 	{
 		return;
@@ -69,9 +64,6 @@ void FCubeFaceCaptureRig::AttachAndOrientFaceCapture(USceneCaptureComponent2D* C
 
 UTextureRenderTarget2D* FCubeFaceCaptureRig::CreateDepthRenderTarget(UObject* Outer, int32 Resolution)
 {
-	// A zero or negative resolution would ask InitCustomFormat for a 0x0 target. Returning nothing is a
-	// usable answer here because the readback paths both skip a face whose target is null, leaving it at
-	// the aggregator's "unsampled = open" default -- the same degradation they take for a failed capture.
 	if (Outer == nullptr || Resolution <= 0)
 	{
 		return nullptr;

@@ -5,35 +5,24 @@
 #include "CoreMinimal.h"
 #include "OcclusionProbeSample.generated.h"
 
-/**
- * Which Lightmass-baked container a probe value comes from, and (as a component property) which one
- * the user wants to read from.
- *
- * The two containers are the two settings of World Settings > Lightmass > Volume Lighting Method:
- * VLM_VolumetricLightmap fills the volumetric lightmap brick data, VLM_SparseVolumeLightingSamples
- * fills the older sparse sample octree. A level only ever has one of them.
- */
+/** ベイク済みプローブ値の取得元コンテナ種別。 */
 UENUM(BlueprintType)
 enum class EOcclusionProbeSourceType : uint8
 {
-	/** Selection only: use VolumetricLightmap when it has data, otherwise VolumeLightingSamples. Never reported as a resolved source. */
+	/** 選択用のみ。データがあるVolumetricLightmapを優先し、なければVolumeLightingSamplesを使う。 */
 	Auto,
 
-	/** Volumetric lightmap brick data (World Settings > Lightmass > Volume Lighting Method = Volumetric Lightmap). */
+	/** ボリュメトリックライトマップのブリックデータから読み取る。 */
 	VolumetricLightmap,
 
-	/** Sparse volume lighting sample octree (Volume Lighting Method = Sparse Volume Lighting Samples). */
+	/** スパースボリュームライティングサンプルの八分木から読み取る。 */
 	VolumeLightingSamples,
 
-	/** Resolved source only: no baked probe data is readable in this world. */
+	/** 解決結果のみ。このワールドに読み取れるベイクデータが無い。 */
 	None
 };
 
-/**
- * Human-readable name for a probe source, for logging and on-screen debug text. Kept next to the enum
- * rather than on FOcclusionProbeSampler so stringifying a value doesn't pull in the sampler (and with it
- * both probe source implementations); inline because this header has no .cpp of its own.
- */
+/** ログやデバッグ表示用に、プローブ取得元を文字列化する。 */
 inline const TCHAR* LexToString(EOcclusionProbeSourceType SourceType)
 {
 	switch (SourceType)
@@ -51,29 +40,18 @@ inline const TCHAR* LexToString(EOcclusionProbeSourceType SourceType)
 	}
 }
 
-/**
- * One Lightmass-baked probe value interpolated at a world position, as read by an IOcclusionProbeSource.
- *
- * Both quantities are baked by Lightmass per probe: the sky bent normal's *length* is the fraction of
- * the sky hemisphere visible from that point (baked sky AO), and DirectionalLightShadowing is how much
- * of the scene's directional light reaches it. Defaults are the fully-open case, matching the
- * "unsampled = open" convention FCubeFaceAggregator uses for the scene-capture path.
- */
+/** 世界座標で補間した、Lightmassベイク済みプローブの1サンプル値。 */
 struct OCCLUSIONCHECK_API FOcclusionProbeSample
 {
-	/** Sky bent normal length in [0, 1]. 1 = whole sky visible, 0 = fully enclosed. Only meaningful when bHasSkyVisibility. */
+	/** 空ベントノーマル長 [0,1]。1で全天可視、0で完全に閉塞。bSkyVisibilityAvailableが真のときのみ有効。 */
 	float SkyVisibility = 1.0f;
 
-	/** Baked directional light shadowing in [0, 1]. 1 = the directional light reaches this point, 0 = fully shadowed. */
+	/** ベイク済みディレクショナルライトの遮蔽度 [0,1]。1で光が届く、0で完全に遮蔽。 */
 	float DirectionalLightShadowing = 1.0f;
 
-	/**
-	 * False when the level's bake has no sky bent normal layer at all. Lightmass only generates it when
-	 * the level has a stationary Sky Light, so a level lit without one produces valid samples whose
-	 * SkyVisibility must not be trusted.
-	 */
-	bool bHasSkyVisibility = false;
+	/** SkyVisibilityを取得できたか。偽なら数値を判定に使わない。 */
+	bool bSkyVisibilityAvailable = false;
 
-	/** False when no baked data covers the queried position; every other field is then meaningless. */
-	bool bValid = false;
+	/** DirectionalLightShadowingを取得できたか。偽なら数値を判定に使わない。 */
+	bool bDirectionalShadowingAvailable = false;
 };

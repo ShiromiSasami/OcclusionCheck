@@ -1,6 +1,6 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
-#include "CubeDepth/CubeDepthFaceReduction.h"
+#include "CubeDepth/CubeFaceDepth.h"
 #include "CubeDepth/CubeOcclusionSample.h"
 #include "Misc/AutomationTest.h"
 
@@ -8,7 +8,7 @@
 
 namespace
 {
-	/** A mask sized and zeroed the way FCubeFaceAggregator::EnsureInitialized sizes it. */
+	/** 十字レイアウト分のゼロ初期化済みマスクを生成する。 */
 	FCubeOcclusionSample MakeMask(int32 FaceSize)
 	{
 		FCubeOcclusionSample Sample;
@@ -18,7 +18,7 @@ namespace
 		return Sample;
 	}
 
-	/** Number of pixels of Sample's mask that fall inside cross cell (Col, Row) and were written. */
+	/** 指定した十字セル内で書き込まれた画素数を数える。 */
 	int32 CountWrittenInCell(const FCubeOcclusionSample& Sample, int32 FaceSize, int32 Col, int32 Row)
 	{
 		int32 Count = 0;
@@ -35,6 +35,7 @@ namespace
 		return Count;
 	}
 
+	/** マスク全体で書き込まれた画素数を数える。 */
 	int32 CountWritten(const FCubeOcclusionSample& Sample)
 	{
 		int32 Count = 0;
@@ -49,36 +50,21 @@ namespace
 	}
 }
 
-/**
- * Covers the debug-mask half of FCubeDepthFaceReduction: the six orientation tables that place each
- * face into the unfolded-cube cross. OcclusionCheck.CubeFaceAggregator exercises the counting half but
- * always with bBuildMask = false, so nothing reaches these tables today.
- *
- * The tables are worth pinning for the same reason FCubeFaceCaptureRig's orientations are: a slipped
- * index or sign does not fail anything. The captures still render, the occlusion ratio is still right
- * (it is counted independently of the mask), and only the debug image is quietly wrong -- which is the
- * one thing a person reaches for when the ratio looks suspicious.
- *
- * These assert the structural invariants (each face lands wholly inside one cell, faces do not share
- * cells, every texel is placed) rather than restating the tables, so a deliberate re-orientation of a
- * face stays free while a slip that overlaps or truncates a face fails. Pure math over float arrays:
- * no world, render target or GPU.
- */
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCubeDepthFaceReductionTest, "OcclusionCheck.CubeDepthFaceReduction",
+/** 各面のデプス縮約が開放/遮蔽色とマスク配置を正しく反映することを確認する。 */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCubeFaceDepthTest, "OcclusionCheck.CubeFaceDepth",
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
 
-bool FCubeDepthFaceReductionTest::RunTest(const FString& Parameters)
+bool FCubeFaceDepthTest::RunTest(const FString& Parameters)
 {
 	constexpr int32 FaceSize = 4;
 	constexpr int32 TexelCount = FaceSize * FaceSize;
 	constexpr float SkyDistance = 1000.0f;
 
 	TArray<float> OpenTexels;
-	OpenTexels.Init(SkyDistance, TexelCount);          // exactly at the threshold counts as open
+	OpenTexels.Init(SkyDistance, TexelCount);
 	TArray<float> OccludedTexels;
 	OccludedTexels.Init(10.0f, TexelCount);
 
-	// Which cross cell each face claimed, as a flat cell index (Row * CubeCrossColumns + Col).
 	int32 CellOfFace[NumCubeFaces];
 
 	for (int32 FaceIndex = 0; FaceIndex < NumCubeFaces; ++FaceIndex)
@@ -86,14 +72,12 @@ bool FCubeDepthFaceReductionTest::RunTest(const FString& Parameters)
 		FCubeOcclusionSample Sample = MakeMask(FaceSize);
 		int64 OpenCount = 0;
 		int64 TotalCount = 0;
-		FCubeDepthFaceReduction::ReduceFace(OpenTexels.GetData(), FaceSize, FaceIndex, SkyDistance,
-			/*bBuildMask=*/true, Sample, OpenCount, TotalCount);
+		FCubeFaceDepth::CountOpen(OpenTexels.GetData(), FaceSize, SkyDistance, OpenCount, TotalCount);
+		FCubeFaceDepth::UpdateDebugMaskFace(OpenTexels.GetData(), FaceSize, FaceIndex, SkyDistance, Sample);
 
 		TestEqual(*FString::Printf(TEXT("face %d counts every texel as open"), FaceIndex), OpenCount, static_cast<int64>(TexelCount));
 		TestEqual(*FString::Printf(TEXT("face %d totals every texel"), FaceIndex), TotalCount, static_cast<int64>(TexelCount));
 
-		// One face writes exactly one cell's worth of pixels. Fewer would mean the flip/rotate chain
-		// collapsed two source texels onto one destination; more would mean it escaped its cell.
 		TestEqual(*FString::Printf(TEXT("face %d writes exactly one cell's worth of pixels"), FaceIndex),
 			CountWritten(Sample), TexelCount);
 
@@ -109,8 +93,6 @@ bool FCubeDepthFaceReductionTest::RunTest(const FString& Parameters)
 			}
 		}
 
-		// Combined with the count above, a fully written cell means the face landed inside cell bounds
-		// rather than straddling two of them.
 		TestTrue(*FString::Printf(TEXT("face %d fills a single cross cell"), FaceIndex), CellOfFace[FaceIndex] != INDEX_NONE);
 	}
 
@@ -118,20 +100,17 @@ bool FCubeDepthFaceReductionTest::RunTest(const FString& Parameters)
 	{
 		for (int32 OtherIndex = FaceIndex + 1; OtherIndex < NumCubeFaces; ++OtherIndex)
 		{
-			// Two faces sharing a cell means one overwrites the other in the real mask, and the cross
-			// shows five faces with one of them repeated.
 			TestTrue(*FString::Printf(TEXT("faces %d and %d claim different cells"), FaceIndex, OtherIndex),
 				CellOfFace[FaceIndex] != CellOfFace[OtherIndex]);
 		}
 	}
 
 	{
-		// Open reads green and occluded reads red; the counting half agrees with what is drawn.
 		FCubeOcclusionSample Sample = MakeMask(FaceSize);
 		int64 OpenCount = 0;
 		int64 TotalCount = 0;
-		FCubeDepthFaceReduction::ReduceFace(OccludedTexels.GetData(), FaceSize, 0, SkyDistance,
-			/*bBuildMask=*/true, Sample, OpenCount, TotalCount);
+		FCubeFaceDepth::CountOpen(OccludedTexels.GetData(), FaceSize, SkyDistance, OpenCount, TotalCount);
+		FCubeFaceDepth::UpdateDebugMaskFace(OccludedTexels.GetData(), FaceSize, 0, SkyDistance, Sample);
 
 		TestEqual(TEXT("an occluded face counts no open texels"), OpenCount, static_cast<int64>(0));
 
@@ -147,30 +126,61 @@ bool FCubeDepthFaceReductionTest::RunTest(const FString& Parameters)
 	}
 
 	{
-		// A mask that is not the FaceSize*4 x FaceSize*3 cross is left alone: the destination index is
-		// computed from FaceSize, so writing into a mask laid out for another size would run off its end.
-		// The counts still run, matching the aggregator's contract that a face always reports its texels.
 		FCubeOcclusionSample Sample = MakeMask(FaceSize + 1);
 		int64 OpenCount = 0;
 		int64 TotalCount = 0;
-		FCubeDepthFaceReduction::ReduceFace(OpenTexels.GetData(), FaceSize, 0, SkyDistance,
-			/*bBuildMask=*/true, Sample, OpenCount, TotalCount);
+		FCubeFaceDepth::CountOpen(OpenTexels.GetData(), FaceSize, SkyDistance, OpenCount, TotalCount);
+		FCubeFaceDepth::UpdateDebugMaskFace(OpenTexels.GetData(), FaceSize, 0, SkyDistance, Sample);
 
 		TestEqual(TEXT("a mismatched mask is left untouched"), CountWritten(Sample), 0);
-		TestEqual(TEXT("a mismatched mask does not stop the counting"), TotalCount, static_cast<int64>(TexelCount));
+		TestEqual(TEXT("counting is unaffected by the mask being unusable"), TotalCount, static_cast<int64>(TexelCount));
 	}
 
 	{
-		// bBuildMask = false is the path every non-debug capture takes, so it must not touch the mask
-		// even when one happens to be sized and attached.
 		FCubeOcclusionSample Sample = MakeMask(FaceSize);
 		int64 OpenCount = 0;
 		int64 TotalCount = 0;
-		FCubeDepthFaceReduction::ReduceFace(OpenTexels.GetData(), FaceSize, 0, SkyDistance,
-			/*bBuildMask=*/false, Sample, OpenCount, TotalCount);
+		FCubeFaceDepth::CountOpen(OpenTexels.GetData(), FaceSize, SkyDistance, OpenCount, TotalCount);
 
-		TestEqual(TEXT("bBuildMask = false writes no pixels"), CountWritten(Sample), 0);
-		TestEqual(TEXT("bBuildMask = false still counts"), OpenCount, static_cast<int64>(TexelCount));
+		TestEqual(TEXT("CountOpen alone writes no pixels"), CountWritten(Sample), 0);
+		TestEqual(TEXT("CountOpen alone still counts"), OpenCount, static_cast<int64>(TexelCount));
+	}
+
+	{
+		static constexpr int32 ProbeLocalX = 1;
+		static constexpr int32 ProbeLocalY = 0;
+		static constexpr int32 ExpectedMaskX[NumCubeFaces] = { 3, 8, 6, 13, 6, 6 };
+		static constexpr int32 ExpectedMaskY[NumCubeFaces] = { 5, 6, 7, 4, 0, 8 };
+
+		for (int32 FaceIndex = 0; FaceIndex < NumCubeFaces; ++FaceIndex)
+		{
+			TArray<float> ProbeTexels;
+			ProbeTexels.Init(SkyDistance, TexelCount);
+			ProbeTexels[ProbeLocalY * FaceSize + ProbeLocalX] = 10.0f;
+
+			FCubeOcclusionSample Sample = MakeMask(FaceSize);
+			FCubeFaceDepth::UpdateDebugMaskFace(ProbeTexels.GetData(), FaceSize, FaceIndex, SkyDistance, Sample);
+
+			int32 RedX = INDEX_NONE;
+			int32 RedY = INDEX_NONE;
+			int32 RedCount = 0;
+			for (int32 MaskY = 0; MaskY < Sample.MaskHeight; ++MaskY)
+			{
+				for (int32 MaskX = 0; MaskX < Sample.MaskWidth; ++MaskX)
+				{
+					if (Sample.MaskPixels[MaskY * Sample.MaskWidth + MaskX] == FColor::Red)
+					{
+						RedX = MaskX;
+						RedY = MaskY;
+						++RedCount;
+					}
+				}
+			}
+
+			TestEqual(*FString::Printf(TEXT("face %d marks exactly one occluded pixel"), FaceIndex), RedCount, 1);
+			TestEqual(*FString::Printf(TEXT("face %d places the occluded texel at the expected mask column"), FaceIndex), RedX, ExpectedMaskX[FaceIndex]);
+			TestEqual(*FString::Printf(TEXT("face %d places the occluded texel at the expected mask row"), FaceIndex), RedY, ExpectedMaskY[FaceIndex]);
+		}
 	}
 
 	return true;

@@ -6,70 +6,51 @@
 #include "Engine/DataAsset.h"
 #include "OcclusionBakeData.generated.h"
 
-/**
- * Stores a baked 3D grid of per-cell open-sky fractions (1 - occlusion), produced by
- * AOcclusionBakeVolume::BakeOcclusion and sampled at runtime via trilinear interpolation by
- * UBakedOcclusionCheckComponent. Grid cells never sampled during a bake default to 1.0 (fully open),
- * matching FCubeFaceAggregator's "unsampled = open" convention.
- */
+/** 遮蔽率の3Dグリッドをトリリニア補間で読み出す、ベイク済みデータアセット。 */
 UCLASS(BlueprintType)
 class OCCLUSIONCHECK_API UOcclusionBakeData : public UDataAsset
 {
 	GENERATED_BODY()
 
 public:
-	/** World-space position of grid point (0,0,0): the min corner of the bake volume's bounds at bake time. */
+	/** グリッド原点(0,0,0)の位置。ベイク時のバウンズ最小コーナー。 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Occlusion|Bake")
 	FVector GridOrigin = FVector::ZeroVector;
 
-	/** World-space size of one grid cell along each axis. */
+	/** 各軸方向のグリッドセル1つのワールド空間サイズ。 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Occlusion|Bake")
 	FVector CellSize = FVector(100.0f, 100.0f, 100.0f);
 
-	/** Number of grid points along each axis (a grid of DimX x DimY x DimZ points, not cells). */
+	/** 各軸方向のグリッド点数（セル数ではなく点数）。 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Occlusion|Bake")
 	FIntVector Dimensions = FIntVector(1, 1, 1);
 
-	/** Flattened as Index = X + Y*Dimensions.X + Z*Dimensions.X*Dimensions.Y. */
+	/** 開放率サンプル配列。Index = X + Y*DimX + Z*DimX*DimYで平坦化。 */
 	UPROPERTY(VisibleAnywhere, Category="Occlusion|Bake")
 	TArray<float> OpenFractionSamples;
 
-	/** Set by EndBake() once a grid was actually written. Read it through IsValidGrid(), which also checks the data. */
+	/** EndBake()でグリッド書き込みが完了するとtrueになるフラグ。 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Occlusion|Bake")
 	bool bIsBaked = false;
 
-	/** When the last successful bake finished, for telling a stale asset from a fresh one. */
+	/** 直前に成功したベイクの完了時刻。 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Occlusion|Bake")
 	FDateTime LastBakeTime;
 
-	/** Trilinearly interpolates the open-sky fraction at WorldLocation. Returns 1.0 (fully open) if the grid isn't baked or WorldLocation is used with flat edge extrapolation outside the grid bounds. */
+	/** WorldLocationの開放率をトリリニア補間で返す。未ベイク時は1.0を返す。 */
 	UFUNCTION(BlueprintCallable, Category="Occlusion|Bake")
 	float SampleOpenFraction(const FVector& WorldLocation) const;
 
-	/**
-	 * Whether this asset holds a grid that can actually be read: baked, positive dimensions, and a sample
-	 * array whose length matches them. This is the gate every reader should ask -- bIsBaked alone only says
-	 * a bake was closed, not that its data survived.
-	 */
+	/** ベイク済みかつ次元とサンプル数が整合しているかを判定する。 */
 	bool IsValidGrid() const;
 
-	// --- Writer API, called only by AOcclusionBakeVolume during a bake. ---
-
-	/**
-	 * Allocates the grid and seeds every point as fully open. A point count that cannot be addressed by the
-	 * flattened int32 index is refused rather than wrapped: Dimensions is zeroed and nothing is allocated,
-	 * so callers should compare Dimensions against what they asked for before starting a long sweep.
-	 */
+	/** グリッドを確保し全点を開放率1.0で初期化する。点数がint32を超えるとDimensionsを0にする。 */
 	void BeginBake(const FVector& InGridOrigin, const FVector& InCellSize, const FIntVector& InDimensions);
 
-	/**
-	 * Writes one sample. GridCoord is range-checked per axis before being flattened, because an
-	 * out-of-range axis can otherwise fold onto a valid index belonging to a different cell; such a
-	 * coordinate is dropped rather than corrupting a neighbour.
-	 */
+	/** 1点分のサンプルを書き込む。GridCoordが範囲外なら何もしない。 */
 	void WriteSample(const FIntVector& GridCoord, float OpenFraction);
 
-	/** Closes the bake and marks the asset baked -- unless BeginBake() never allocated, in which case the flag stays false. */
+	/** ベイクを終了しbIsBakedをtrueにする。未確保の場合は何もしない。 */
 	void EndBake();
 
 private:

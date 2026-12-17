@@ -13,13 +13,7 @@ class UOcclusionBakeData;
 
 DECLARE_LOG_CATEGORY_EXTERN(LogOcclusionBake, Log, All);
 
-/**
- * Map-placeable volume: bakes a 3D grid of open-sky-fraction samples into a UOcclusionBakeData, walking
- * this volume's own placed brush bounds (axis-aligned, rotation ignored) and capturing a 6-face depth
- * cubemap at each grid point, reusing FCubeFaceCaptureRig / FCubeDepthSyncReadback / FCubeFaceAggregator
- * the same way URuntimeOcclusionCheckComponent does. Behaves like GI/Lightmass importance volumes: drop
- * it into the level, resize the brush, assign a BakeDataAsset, and press Bake Occlusion.
- */
+/** 配置したブラシ範囲内を6方向深度キャプチャで走査し、開放率グリッドをベイクするボリューム。 */
 UCLASS(hidecategories=(Collision, Brush, Attachment, Physics, Volume))
 class OCCLUSIONCHECK_API AOcclusionBakeVolume : public AVolume
 {
@@ -28,55 +22,55 @@ class OCCLUSIONCHECK_API AOcclusionBakeVolume : public AVolume
 public:
 	AOcclusionBakeVolume();
 
-	/** Target spacing in uu between sample points. The actual cell size is derived from it so the grid spans the volume bounds exactly. */
+	/** サンプル点の目標間隔(uu)。実際のセルサイズはこれから算出される。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Bake|Grid", meta=(ClampMin="10.0"))
 	float TargetGridSpacing = 200.0f;
 
-	/** Per-face resolution of the depth cubemap captured at every grid point. Six faces are rendered per point. */
+	/** 各グリッド点で6面キャプチャする深度キューブマップの1面あたりの解像度。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Bake", meta=(ClampMin="1"))
 	int32 CubemapResolution = 16;
 
-	/** Distance in uu at or beyond which a depth texel counts as open sky; also the captures' culling distance. */
+	/** この距離(uu)以上の深度を開放空とみなす閾値。キャプチャのカリング距離にも使う。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Bake", meta=(ClampMin="1.0"))
 	float SkyDistance = 20000.0f;
 
-	/** Actors hidden from every face capture, so they do not count as occluders in the bake. */
+	/** 全面キャプチャから除外し、遮蔽物として数えないアクター。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	TArray<TObjectPtr<AActor>> BlacklistActors;
 
-	/** Excludes particles from the bake captures. */
+	/** パーティクルをベイクキャプチャから除外する。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideParticles = false;
 
-	/** Excludes instanced foliage from the bake captures. */
+	/** インスタンスフォリッジをベイクキャプチャから除外する。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideFoliage = false;
 
-	/** Excludes skeletal meshes from the bake captures -- they move, so baking them in is usually wrong. */
+	/** スケルタルメッシュをベイクキャプチャから除外する。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideSkeletalMeshes = false;
 
-	/** Excludes translucent geometry from the bake captures. */
+	/** 半透明ジオメトリをベイクキャプチャから除外する。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideTranslucency = false;
 
-	/** Excludes decals from the bake captures. */
+	/** デカールをベイクキャプチャから除外する。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Blacklist")
 	bool bHideDecals = false;
 
-	/** Data asset the bake writes its grid into. Create one from the Content Browser and save it after baking. */
+	/** ベイク結果のグリッドを書き込むデータアセット。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Occlusion|Bake")
 	TObjectPtr<UOcclusionBakeData> BakeDataAsset;
 
-	/** Draws the volume bounds, and the individual sample points for small enough grids, live in the editor viewport. */
+	/** ボリューム範囲とサンプル点をエディタビューポートに表示する。 */
 	UPROPERTY(EditAnywhere, Category="Occlusion|Debug")
 	bool bShowDebugGrid = false;
 
-	/** Bakes the grid inside this volume's current brush bounds into BakeDataAsset. */
+	/** 現在のブラシ範囲でグリッドをベイクし、BakeDataAssetへ書き込む。 */
 	UFUNCTION(CallInEditor, Category="Occlusion|Bake")
 	void BakeOcclusion();
 
-	/** Returns Dimensions.X * Dimensions.Y * Dimensions.Z for the current brush bounds/TargetGridSpacing, for previewing bake cost before running BakeOcclusion. */
+	/** 現在のブラシ範囲とTargetGridSpacingから、総サンプル点数を返す。 */
 	UFUNCTION(CallInEditor, Category="Occlusion|Bake")
 	int32 EstimateSampleCount() const;
 
@@ -85,49 +79,34 @@ protected:
 	virtual bool ShouldTickIfViewportsOnly() const override;
 
 private:
-	/**
-	 * SkyDistance guarded against the values ClampMin cannot stop, since the property is
-	 * BlueprintReadWrite and can be written from anywhere. Zero or negative would make every depth texel
-	 * compare as open (FCubeDepthFaceReduction tests Depth >= SkyDistance) and bake the whole volume as
-	 * fully open with nothing logged. Read through this everywhere rather than from the property
-	 * directly: SkyDistance feeds both the captures' culling distance and the readback's open-sky
-	 * threshold, and guarding only one of the two would leave the culling distance below the threshold,
-	 * baking the geometry in the gap as open.
-	 */
+	/** ベイクを開始できるかを検証し、できない理由をログに出してfalseを返す。 */
+	bool CheckBakePreconditions() const;
+
+	/** SkyDistanceを1.0以上にクランプした値を返す。 */
 	float GetEffectiveSkyDistance() const;
 
-	/**
-	 * Creates 6 face captures + render targets attached to CaptureAnchor (idempotent), and re-applies the
-	 * current blacklist. On an already-built rig, also re-applies CubemapResolution / SkyDistance if either
-	 * was edited since the rig was built, so a second bake never runs with a stale render target size or
-	 * far-clip distance while BakeOcclusion feeds the edited SkyDistance to the readback threshold.
-	 */
+	/** 6方向分のキャプチャコンポーネントとレンダーターゲットを構築・更新する。 */
 	void EnsureCaptureRig();
 
-	// Non-root child of RootComponent (the volume's BrushComponent): repositioned per grid point during a
-	// bake so the placed volume/brush itself never moves.
+	/** ベイク中に各グリッド点へ移動するキャプチャ用の子コンポーネント。 */
 	UPROPERTY()
 	TObjectPtr<USceneComponent> CaptureAnchor;
 
-	// Sized by a literal rather than NumCubeFaces because UHT parses the length of a reflected fixed-size
-	// array itself and does not resolve constants from other headers. The two must stay equal; the
-	// FCubeFaceCaptureRig helpers these are passed to take a reference to a NumCubeFaces array, so a
-	// mismatch is a compile error rather than something that reaches runtime.
+	/** 6方向分の深度シーンキャプチャコンポーネント。 */
 	UPROPERTY()
 	TObjectPtr<USceneCaptureComponent2D> FaceCaptures[NumCubeFaces];
 
-	/** Depth targets the six face captures render into, re-created when CubemapResolution changes. */
+	/** 6方向分の深度レンダーターゲット。CubemapResolution変更時に再生成される。 */
 	UPROPERTY(Transient)
 	TObjectPtr<UTextureRenderTarget2D> FaceRenderTargets[NumCubeFaces];
 
+	/** FaceCapturesを生成・登録済みか。 */
 	bool bCaptureRigReady = false;
 
-	// Resolution and sky distance the current rig was actually built with, compared against the editable
-	// properties on every EnsureCaptureRig() so edits between bakes take effect.
+	/** 現在のリグを構築した際の解像度とSkyDistance。編集による差分検出に使う。 */
 	int32 CachedRigResolution = 0;
 	float CachedRigSkyDistance = 0.0f;
 
-	// Last sample count that triggered the "debug grid exceeds the draw-point cap" warning, so the
-	// warning is logged once per distinct over-cap count instead of every Tick while capped.
+	/** デバッグ描画上限超過の警告を出した直前のサンプル数。重複ログ抑制用。 */
 	int32 LastLoggedOverCapSampleCount = 0;
 };

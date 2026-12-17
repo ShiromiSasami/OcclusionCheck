@@ -8,8 +8,6 @@ namespace OcclusionBakeGrid
 	{
 		const double SpacingD = Spacing > 0.0f ? Spacing : 1.0;
 
-		// A large volume with a small spacing can drive the point count past int32, and FMath::RoundToInt on
-		// an out-of-range value is undefined, so the rounding is done in double and clamped before the cast.
 		auto AxisDimension = [SpacingD](double AxisExtent) -> int32
 		{
 			const double Count = FMath::Floor(2.0 * AxisExtent / SpacingD + 0.5) + 1.0;
@@ -34,10 +32,41 @@ namespace OcclusionBakeGrid
 
 	int32 SaturatingPointCount(const FIntVector& Dimensions)
 	{
-		// Multiplied as int64 and saturated rather than wrapped: every caller only compares the result
-		// against a cap (50,000 to bake, 5,000 to debug-draw), and a wrapped product could land under the
-		// cap and let BakeOcclusion() start a grid it can never finish.
 		const int64 PointCount = static_cast<int64>(Dimensions.X) * Dimensions.Y * Dimensions.Z;
 		return static_cast<int32>(FMath::Min<int64>(PointCount, MAX_int32));
+	}
+}
+
+FOcclusionBakeGridLayout FOcclusionBakeGridLayout::FromBounds(const FVector& Center, const FVector& Extent, float Spacing)
+{
+	FOcclusionBakeGridLayout Layout;
+	Layout.Dimensions = OcclusionBakeGrid::ComputeDimensions(Extent, Spacing);
+	Layout.CellSize = OcclusionBakeGrid::ComputeCellSize(Layout.Dimensions, Extent, Spacing);
+	Layout.Origin = Center - Extent;
+	return Layout;
+}
+
+int32 FOcclusionBakeGridLayout::PointCount() const
+{
+	return OcclusionBakeGrid::SaturatingPointCount(Dimensions);
+}
+
+FVector FOcclusionBakeGridLayout::PointLocation(const FIntVector& Coordinate) const
+{
+	return Origin + FVector(Coordinate.X * CellSize.X, Coordinate.Y * CellSize.Y, Coordinate.Z * CellSize.Z);
+}
+
+void FOcclusionBakeGridLayout::ForEachPoint(TFunctionRef<void(const FIntVector& Coordinate, const FVector& Location)> Visitor) const
+{
+	for (int32 Z = 0; Z < Dimensions.Z; ++Z)
+	{
+		for (int32 Y = 0; Y < Dimensions.Y; ++Y)
+		{
+			for (int32 X = 0; X < Dimensions.X; ++X)
+			{
+				const FIntVector Coordinate(X, Y, Z);
+				Visitor(Coordinate, PointLocation(Coordinate));
+			}
+		}
 	}
 }
