@@ -1,4 +1,4 @@
-// Copyright Epic Games, Inc. All Rights Reserved.
+// Copyright (c) 2026 ShiromiSasami. Licensed under the MIT License.
 
 #include "Probe/OcclusionProbeSampler.h"
 #include "Probe/OcclusionProbeSource.h"

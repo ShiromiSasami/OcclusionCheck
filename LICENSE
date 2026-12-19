@@ -1,3 +1,14 @@
+Scope of this license
+
+The MIT License below applies only to the original source code written by
+ShiromiSasami in this repository. It does not apply to code, assets or
+configuration files that come from Unreal Engine or its templates, including
+modified versions of them. Those remain subject to the Unreal Engine End User
+License Agreement (https://www.unrealengine.com/eula/unreal).
+See THIRD_PARTY_NOTICES.md for which files belong to which group.
+
+-------------------------------------------------------------------------------
+
 MIT License
 
 Copyright (c) 2026 ShiromiSasami

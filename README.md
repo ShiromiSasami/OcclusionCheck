@@ -1352,8 +1352,9 @@ LogOcclusionCheck: Enclosure state changed on RuntimeOcclusionCheckComponent: En
 このプロジェクトで方式3 が全開放を報告する理由 —— は
 **`docs/articles/occlusion.md`** に置き、ソースには書きません。
 
-唯一の例外は全ファイル先頭の
-`// Copyright Epic Games, Inc. All Rights Reserved.` で、これは英語のままです。
+唯一の例外は全ファイル先頭の著作権表示で、これは英語のままです。
+自作のファイルは `// Copyright (c) 2026 ShiromiSasami. Licensed under the MIT License.`、
+Unreal Engine のテンプレート由来のファイルは `// Copyright Epic Games, Inc. All Rights Reserved.` です。
 
 ---
 
@@ -1378,3 +1379,16 @@ LogOcclusionCheck: Enclosure state changed on RuntimeOcclusionCheckComponent: En
 `UOcclusionBakeVolumeComponent` が置かれていたレベルは、そのコンポーネントを失います。
 `AOcclusionBakeVolume` を配置し、`TargetGridSpacing`、`BakeDataAsset`、
 ブラックリスト設定、そして旧 `BoxExtent` の代わりにブラシサイズを再設定してください。
+
+---
+
+## ライセンス
+
+MIT ライセンスで提供するのは、ShiromiSasami が独自に作成したソースコードだけです。リポジトリ全体が MIT ライセンスというわけではありません。
+
+| 対象 | ライセンス |
+|---|---|
+| `Source/OcclusionCheck/` の自作コード（先頭行が `Copyright (c) 2026 ShiromiSasami` のファイル） | [MIT License](LICENSE) |
+| Unreal Engine とそのテンプレート由来のコード・アセット・設定（改変したものも含む） | [Unreal Engine EULA](https://www.unrealengine.com/eula/unreal) |
+
+ファイルごとの区分は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にあります。
